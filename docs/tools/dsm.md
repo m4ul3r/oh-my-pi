@@ -63,6 +63,8 @@ Handles expose `id`, `backend`, `ref`, `path`, and `info`. Targets accept a symb
 
 - Bare `read <binary>` (ELF/PE/Mach-O, extensionless included) and bare `read <db>.i64`/`.idb`/`.bndb` return on-disk metadata only. They never open a database or provision a backend. The footer lists the explicit analysis selectors and points to `help://eval/dsm`, or says analysis is disabled.
 - Analysis selectors (`bin:overview`, `bin:<func|0xaddr>`, `bin:<func>:asm`, `:imports`, `:exports`, `:strings`, `:xrefs:<func|0xaddr>`) open the database through the same daemon units as `dsm.open`. See [`read`](read.md#executables-and-disassembler-databases).
+- Binary Ninja PE imports can be followed by their displayed `DLL!name`, for example `app.exe:xrefs:KERNEL32!GetCommandLineW`. This selects that module's import address, not a same-named import from a different DLL. Module names are case-insensitive and may include `.dll`; symbol names are case-sensitive. If multiple DLLs supply a bare import name, use a qualified selector or an address.
+- On Mach-O, Binary Ninja's `:imports` labels the listed address (typically a **pointer slot**) and shows any **call stub** addresses for the same import. Use a stub to find code calling the import and a slot to see references to the pointer itself. `:xrefs` labels which address it resolved; different counts are expected. The Python `imports()` helper still returns one `(address, module, name)` tuple per import.
 
 ## Flow
 

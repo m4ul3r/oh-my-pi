@@ -22,6 +22,7 @@ class _Names:
 
 
 BranchType = _Names("BranchType")
+Endianness = _Names("Endianness")
 SectionSemantics = _Names("SectionSemantics")
 SymbolBinding = _Names("SymbolBinding")
 SymbolType = _Names("SymbolType")

@@ -19,6 +19,17 @@
 
 ### Fixed
 
+- Binary Ninja accepts `DLL!name` from PE import listings and identifies Mach-O call stubs and pointer slots in import and cross-reference views.
+- `read program:overview` and other local binary views now work for extensionless filenames when no MCP server is configured.
+- Binary Ninja cross-references now type an instruction's load, store or address-taking reference as `DATA` instead of `CODE`, so `callers` no longer lists functions that only reference a string or global or take a function's address, and `xrefs_from` no longer lists address 0 for a call through an unfilled import slot.
+- The Binary Ninja backend now resolves the `data_…` and `label_…` names its pseudocode prints, `name_of` and `rename` report `data_…` for an unnamed data variable, and a name several functions share (a demangled C++ overload, two static functions) is refused with their addresses instead of resolving to an arbitrary one.
+- The Binary Ninja overview now lists the segments of an ELF without a section table, such as a QSEE trusted app, instead of only the sections Binary Ninja made up for it.
+- Opening an ELF whose machine Binary Ninja has no architecture for, such as a Hexagon DSP image, now fails with an error instead of producing an x86 analysis.
+- Binary Ninja disassembly (`asm`, `:asm`) of an AArch64 database opened from disk now names call targets and stack variables instead of printing `bl 0x…` until the function's pseudocode had been viewed.
+- Binary Ninja `xrefs_to` on a function with hundreds of callers now returns in milliseconds instead of around ten seconds.
+- Binary Ninja `exec` errors now show a traceback that starts at your code and quotes the failing line, without the worker's own frames.
+- Binary Ninja `functions()` and `imports()` patterns now also match demangled C++ names, so a name copied from pseudocode (`CdnServer::findFile`) finds the function.
+- `dsm.get()` and `dsm.open()` now say that nothing is open, that no open database matches, or that the file does not exist, instead of reporting a closed reference or "not an executable".
 - Tern sessions show Nerd Font symbols again instead of falling back to the `symbolPreset` setting once startup finishes
 - Glyph Protocol terminals (rio) switch to Nerd Font symbols again when the icon handshake finishes after startup
 - A hashline edit rejected for a stale tag now shows the anchored lines where they sit in the current file, naming moved lines (`20→25`) and lines another writer changed or removed along with the nearest current rows. Under the new tag, an edit at an old number that now holds a different line is refused instead of overwriting it, while an edit at a moved line's new number, or at a line rewritten in place, is accepted ([#17874](https://github.com/can1357/oh-my-pi/issues/17874))
@@ -285,6 +296,9 @@
 - Improved `@` completion: Tab picks the highlighted row, folder completion lists every entry, and the list no longer flickers while you type.
 - `timeout` in the bash tool now also kills processes left running by its command, except `nohup` programs, self-detaching daemons and `timeout --foreground`.
 
+- `!command` values in `models.yml` (`apiKey`, `headers`) can now read variables defined in `~/.env` or `~/.omp/agent/.env` on macOS and Windows; previously the command saw an empty value.
+- The bash tool's visualization now draws a script run by `bash file.sh`, `source`, or `eval "$var"` as one block under the command that ran it, instead of repeating a “built at runtime” header above every line of the script.
+- Hindsight now retains only the turns added by a `/tan` fork, not the parent transcript it inherited for context ([#20259](https://github.com/can1357/oh-my-pi/issues/20259)).
 ### Fixed
 
 - An HTTP MCP server that answers `resources/templates/list` (or another resource/prompt listing) with 401/403 no longer puts omp into an endless OAuth refresh and re-attach loop; after one refresh the listing is logged and skipped, and the server stays connected ([#21130](https://github.com/can1357/oh-my-pi/issues/21130)).

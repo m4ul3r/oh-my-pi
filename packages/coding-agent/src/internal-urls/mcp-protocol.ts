@@ -230,7 +230,7 @@ export class McpProtocolHandler implements ProtocolHandler {
 	async resolve(url: InternalUrl, context?: ResolveContext): Promise<InternalResource<string | Buffer>> {
 		const mcpManager = await MCPManager.load();
 		if (!mcpManager) {
-			throw new Error("No MCP manager available. MCP servers may not be configured.");
+			throw new McpResourceNotFoundError("No MCP manager available. MCP servers may not be configured.");
 		}
 		const resource = await readMcpResource(mcpManager, url, { signal: context?.signal, elicit: context?.elicit });
 		if (resource) return resource;

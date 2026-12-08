@@ -54,6 +54,8 @@ const runtime = headlessRuntime();
 const isRoot = process.getuid?.() === 0;
 /** Builds the shared-library fixture; the import test is skipped without it. */
 const cc = Bun.which("cc");
+/** Builds the AArch64 fixture, whose disassembly depends on loaded analysis; that test is skipped without it. */
+const aarch64Cc = Bun.which("aarch64-linux-gnu-gcc");
 
 interface ExecResult {
 	output: string;
@@ -136,6 +138,54 @@ int api(const char *s) { return helper(dep_fn(puts(s))); }
 		await $`${cc} -c -fPIC -O2 -fno-plt -fcf-protection=none -o tail.o tail.c`.cwd(src).quiet();
 		await $`${cc} -shared -o libfix.so fix.o direct.o tail.o -L. -ldep`.cwd(src).quiet();
 		return path.join(src, "libfix.so");
+	}
+
+	/**
+	 * A shared library for reference types: `greeting` returns a string literal, `tick` updates the
+	 * static `counter`, `run` calls `tick` and `remember` only stores its address. Two translation
+	 * units each define a static `twin`, called by `use_a` and `use_b`. Under C++ names given with asm
+	 * labels, `omp::twice` is defined and `ext::twice` imported.
+	 */
+	async function buildReferenceLibrary(): Promise<string> {
+		if (!cc) throw new Error("no C compiler on PATH");
+		const src = tmp.join("src");
+		fs.mkdirSync(src);
+		await Bun.write(
+			path.join(src, "refs.c"),
+			[
+				"static int counter;",
+				"static void tick(void) { counter++; }",
+				"static void (*saved)(void);",
+				'const char *greeting(void) { return "omp greeting"; }',
+				"void remember(void) { saved = tick; }",
+				"void run(void) { tick(); }",
+				'int omp_twice(int x) __asm__("_ZN3omp5twiceEi");',
+				"int omp_twice(int x) { return 2 * x; }",
+				'extern int ext_twice(int x) __asm__("_ZN3ext5twiceEi");',
+				"int call_ext(int x) { return ext_twice(x); }",
+				"",
+			].join("\n"),
+		);
+		await Bun.write(
+			path.join(src, "twin_a.c"),
+			"static int twin(int x) { return x + 1; }\nint use_a(int x) { return twin(x); }\n",
+		);
+		await Bun.write(
+			path.join(src, "twin_b.c"),
+			"static int twin(int x) { return x + 2; }\nint use_b(int x) { return twin(x); }\n",
+		);
+		await $`${cc} -shared -fPIC -O0 -o librefs.so refs.c twin_a.c twin_b.c`.cwd(src).quiet();
+		return path.join(src, "librefs.so");
+	}
+
+	/** A copy of the input named `name`, its ELF header changed by `patch`. */
+	async function patchedInput(name: string, patch: (bytes: Uint8Array, is64: boolean) => void): Promise<string> {
+		const bytes = await Bun.file(INPUT).bytes();
+		if (bytes[5] !== 1) throw new Error(`${INPUT} is not a little-endian ELF`);
+		patch(bytes, bytes[4] === 2);
+		const file = tmp.join(name);
+		await Bun.write(file, bytes);
+		return file;
 	}
 
 	function inPlaceLocation(database: string): DatabaseLocation {
@@ -291,9 +341,11 @@ missing`;
 				ea: data,
 				type: "uint32_t",
 			});
+			// An unnamed data variable is called what pseudocode calls it, and that name resolves.
+			expect((await exec(worker, `hex(resolve('data_${dataStart}'))`)).value).toBe(`'${data}'`);
 			expect(await worker.request("rename", { target: data, name: "omp_global" })).toEqual({
 				ea: data,
-				old: "",
+				old: `data_${dataStart}`,
 				new: "omp_global",
 			});
 			const inside = entryAddresses[1];
@@ -316,7 +368,12 @@ missing`;
 			);
 			expect(failed.output).toBe("ran\n");
 			expect(failed.value).toBeNull();
-			expect(failed.error).toContain("RuntimeError: boom");
+			// The traceback starts at the code's own frame, not the worker's, and quotes the line.
+			expect(failed.error).toStartWith(
+				'Traceback (most recent call last):\n  File "<binja-exec>", line 4, in <module>\n',
+			);
+			expect(failed.error).toContain("    raise RuntimeError('boom')\n");
+			expect(failed.error).toEndWith("RuntimeError: boom\n");
 			expect((await exec(worker, "[name for _, name in functions('^omp_')], func('omp_kept').comment")).value).toBe(
 				"(['omp_kept'], 'omp note')",
 			);
@@ -463,6 +520,123 @@ missing`;
 			);
 			expect((await exec(worker, codeRefs("tail"))).value).toBe("[('CODE', 'puts')]");
 			await finish(worker);
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it.skipIf(!cc)(
+		"types a reference by what its instruction does, counts only calls and jumps as callers, and refuses a name two functions share",
+		async () => {
+			const library = await buildReferenceLibrary();
+			const dir = stageInput(library);
+			const worker = await open(storeLocation(dir, true, library));
+
+			// Binary Ninja records the string an instruction points at as a code reference; it is data.
+			const literal = (await exec(worker, "hex(strings('^omp greeting$')[0][0])")).value?.slice(1, -1);
+			if (!literal) throw new Error("no 'omp greeting' string");
+			expect(await view(worker, "xrefs", literal)).toMatch(/^0x[0-9a-f]+ {2}DATA {2}in greeting$/m);
+			expect((await exec(worker, `callers(${literal})`)).value).toBe("[]");
+			// Binary Ninja also counts the instructions the pointer flows through, the `ret` included.
+			const fromGreeting = `sorted({x['type'] for x in xrefs_from('greeting') if x['to'] == ${literal}})`;
+			expect((await exec(worker, fromGreeting)).value).toBe("['DATA']");
+			// Reading and writing a global are data uses.
+			const counter = (await view(worker, "xrefs", "counter")).split("\n").slice(1);
+			expect(new Set(counter.map(line => line.replace(/^0x[0-9a-f]+ {2}/, "")))).toEqual(new Set(["DATA  in tick"]));
+			// Storing a function's address is no call: `remember` is not a caller.
+			const tick = await view(worker, "xrefs", "tick");
+			expect(tick).toMatch(/^0x[0-9a-f]+ {2}CALL {2}in run$/m);
+			expect(tick).toMatch(/^0x[0-9a-f]+ {2}DATA {2}in remember$/m);
+			expect((await exec(worker, "callers('tick')")).value).toBe("['run']");
+
+			// Listed names stay mangled; a pattern written as pseudocode prints the name still finds them.
+			expect((await exec(worker, "[name for _, name in functions('omp::twice')]")).value).toBe(
+				"['_ZN3omp5twiceEi']",
+			);
+			expect((await exec(worker, "[name for _, _, name in imports('ext::twice')]")).value).toBe(
+				"['_ZN3ext5twiceEi']",
+			);
+
+			// Both static `twin`s answer to the name; neither is picked for the caller.
+			expect((await exec(worker, "resolve('twin')")).error).toMatch(
+				/LookupError: ambiguous symbol twin, pass an address: 0x[0-9a-f]+ twin, 0x[0-9a-f]+ twin/,
+			);
+			await expect(view(worker, "pseudocode", "twin")).rejects.toThrow(/ambiguous symbol twin/);
+			await worker.close({ save: false });
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it(
+		"lists the segments of an ELF without a section table, not the sections Binary Ninja makes up for it",
+		async () => {
+			const input = await patchedInput("true-nosections", (bytes, is64) => {
+				// e_shoff, e_shentsize, e_shnum and e_shstrndx.
+				if (is64) {
+					bytes.fill(0, 0x28, 0x30);
+					bytes.fill(0, 0x3a, 0x40);
+				} else {
+					bytes.fill(0, 0x20, 0x24);
+					bytes.fill(0, 0x2e, 0x34);
+				}
+			});
+			const dir = stageInput(input);
+			const worker = await open(storeLocation(dir, true, input));
+
+			const overview = await view(worker, "overview");
+			const entry = /^base 0x[0-9a-f]+ entry 0x([0-9a-f]+) /m.exec(overview)?.[1];
+			if (!entry) throw new Error(`no entry point in:\n${overview}`);
+			const regions = [...overview.matchAll(/^ {2}(\S+) 0x([0-9a-f]+)-0x([0-9a-f]+) (\S{3}) (\S*)$/gm)];
+			// Besides Binary Ninja's external sections, only the program's segments.
+			const segments = regions.filter(region => region[5] !== "XTRN").map(region => region[1]);
+			expect(segments).toEqual(segments.map((_, i) => `seg${i}`));
+			const inside = (region: RegExpMatchArray) =>
+				BigInt(`0x${region[2]}`) <= BigInt(`0x${entry}`) && BigInt(`0x${entry}`) < BigInt(`0x${region[3]}`);
+			expect(regions.find(inside)?.slice(4)).toEqual(["r-x", "CODE"]);
+			await worker.close({ save: false });
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it(
+		"refuses an ELF whose machine Binary Ninja has no architecture for and publishes no database",
+		async () => {
+			// EM_QDSP6 (Hexagon), which Binary Ninja would load as x86.
+			const input = await patchedInput("true-hexagon", bytes => {
+				bytes[18] = 164;
+				bytes[19] = 0;
+			});
+			const dir = stageInput(input);
+			const loc = storeLocation(dir, true, input);
+			const worker = await spawn(loc);
+
+			await expect(worker.open(loc)).rejects.toThrow(/no architecture for .*true-hexagon: ELF machine 164/);
+			expect(worker.opened).toBe(false);
+			expect(fs.readdirSync(dir).filter(name => name !== "db.lock")).toEqual(["true-hexagon"]);
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it.skipIf(!aarch64Cc)(
+		"names call targets in the disassembly of a reopened AArch64 database",
+		async () => {
+			const src = tmp.join("src");
+			fs.mkdirSync(src);
+			await Bun.write(
+				path.join(src, "arm.c"),
+				"static int helper(int x) { return x + 1; }\nint api(int x) { return helper(x) * 2; }\n",
+			);
+			await $`${aarch64Cc} -shared -fPIC -O0 -nostdlib -o libarm.so arm.c`.cwd(src).quiet();
+			const library = path.join(src, "libarm.so");
+			const dir = stageInput(library);
+			let worker = await open(storeLocation(dir, true, library));
+			await worker.close({ save: false });
+			expect(await worker.exited).toBe(0);
+
+			// A new worker loads the database with no IL for any function: until it is lifted, AArch64
+			// disassembly shows `bl 0x…` for the call.
+			worker = await open(storeLocation(dir, false, library));
+			expect(await view(worker, "asm", "api")).toMatch(/^0x[0-9a-f]+ {2}bl +helper$/m);
+			await worker.close({ save: false });
 		},
 		TEST_TIMEOUT_MS,
 	);

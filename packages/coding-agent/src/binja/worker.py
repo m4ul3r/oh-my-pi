@@ -29,6 +29,7 @@ import collections
 import hashlib
 import io
 import json
+import linecache
 import os
 import re
 import signal
@@ -354,7 +355,7 @@ transport = _Transport(sys.argv[1:])
 
 # The listener is bound; the daemon can connect while this import runs.
 import binaryninja  # noqa: E402
-from binaryninja import BranchType, SectionSemantics, Symbol, SymbolBinding, SymbolType, TypeClass  # noqa: E402
+from binaryninja import BranchType, Endianness, SectionSemantics, Symbol, SymbolBinding, SymbolType, TypeClass  # noqa: E402
 
 BV = None
 NS = {}
@@ -408,25 +409,48 @@ def wait_analysis():
     _wait_analysis(_bv())
 
 
+# What Binary Ninja shows for an unnamed data variable (`data_404010`) or code label (`label_401234`).
+# Like its `sub_401020` functions they have no symbol, and the address is part of the name.
+_AUTO_NAME = re.compile(r"(?:data|label)_([0-9a-fA-F]+)")
+
+
 def _symbol_address(bv, name):
     # Binary Ninja orders these by kind: a function before its PLT entry, the import slot last.
     symbols = bv.get_symbols_by_name(name)
+    if bv.view_type == "PE" and len(symbols) > 1 and symbols[0].type in _IMPORT_TYPES:
+        # An ordinary definition still wins. Do not silently pick between two DLLs' IAT slots.
+        modules = {
+            _pe_module_key(module): module
+            for symbol in symbols
+            if symbol.type in _IMPORT_TYPES and symbol.name == name and (module := _import_module(symbol))
+        }
+        if len(modules) > 1:
+            choices = ", ".join(f"{module}!{name}" for module in sorted(modules.values()))
+            raise LookupError(f"ambiguous PE import {name}, use a qualified selector: {choices}")
     owners = [(symbol, f) for symbol in symbols if (f := bv.get_function_at(symbol.address)) is not None]
     if owners:
         # Several functions of one kind can share a name, one of them only as a second symbol (an
-        # export that is also a `j_` thunk): prefer one that is listed under this name.
+        # export that is also a `j_` thunk): prefer the ones listed under this name.
         best = [f for symbol, f in owners if symbol.type == owners[0][0].type]
-        return next((f for f in best if f.name == name), best[0]).start
+        starts = sorted({f.start for f in [f for f in best if f.name == name] or best})
+        if len(starts) > 1:
+            # C++ overloads share their demangled name, and static functions can share theirs.
+            found = ", ".join(f"0x{ea:x} {bv.get_function_at(ea).name}" for ea in starts)
+            raise LookupError(f"ambiguous symbol {name}, pass an address: {found}")
+        return starts[0]
     if symbols:
         return symbols[0].address
     # Functions Binary Ninja named itself (`sub_401020`) have no symbol.
     for f in bv.get_functions_by_name(name):
         return f.start
+    auto = _AUTO_NAME.fullmatch(name)
+    if auto is not None and bv.is_valid_offset(ea := int(auto.group(1), 16)):
+        return ea
     return None
 
 
 def resolve(t):
-    """Resolve a symbol name, "0x" address string or int address to an int address."""
+    """Resolve a symbol name (including PE DLL!name), "0x" string or int address to an int address."""
     bv = _bv()
     if isinstance(t, bool):
         raise TypeError(f"invalid target: {t!r}")
@@ -434,6 +458,11 @@ def resolve(t):
         ea = t
     elif isinstance(t, str):
         s = t.strip()
+        if "!" in s and bv.view_type == "PE":
+            ea = _pe_import_address(bv, s)
+            if ea is not None:
+                return ea
+            # A literal symbol can itself contain '!'. Never retry just the part after it.
         if s[:2].lower() != "0x":
             for name in (s, "_" + s):
                 ea = _symbol_address(bv, name)
@@ -476,11 +505,15 @@ def _name_at(ea):
     if symbol is not None:
         return symbol.name
     f = bv.get_function_at(ea)
-    return f.name if f is not None else None
+    if f is not None:
+        return f.name
+    # An unnamed data variable has no symbol either; show the name pseudocode gives it.
+    var = bv.get_data_var_at(ea)
+    return f"data_{ea:x}" if var is not None and var.address == ea else None
 
 
 def name_of(ea):
-    """Name at int address, or its hex address when unnamed."""
+    """Name at int address (`data_…` for an unnamed data variable, as pseudocode shows it), or its hex address when unnamed."""
     return _name_at(ea) or _hex(ea)
 
 
@@ -498,6 +531,9 @@ def _blocks(f):
 
 
 def _asm_lines(f):
+    # Until a function of a reopened database has IL, some architectures (AArch64) render it without
+    # analysis: `bl 0x40e230` for `bl rsi_log_write`, no stack variables. Lifting it fixes that.
+    _ = f.llil
     return [
         f"0x{line.address:x}  {str(line).rstrip()}"
         for block in _blocks(f)
@@ -545,12 +581,21 @@ _JUMP_BRANCHES = (
 )
 
 
-def _is_call(f, ea, arch=None):
-    if not f.is_call_instruction(ea, arch):
-        return False
-    arch = arch or f.arch
+def _ref_type(f, ea, arch):
+    """How the instruction at ea uses an address it references: CALL calls it or through it, CODE jumps to it or through it, DATA is any other use (a load, a store, its address taken)."""
+    # Binary Ninja records every address an instruction mentions as a code reference, the string an
+    # `add` points at and the global a `ldr` reads included; IDA and Ghidra type those as data.
     info = arch.get_instruction_info(_bv().read(ea, arch.max_instr_length), ea)
-    return info is None or all(branch.type not in _JUMP_BRANCHES for branch in info.branches)
+    branches = info.branches if info is not None else ()
+    if any(branch.type in _JUMP_BRANCHES for branch in branches):
+        return "CODE"
+    if any(branch.type == BranchType.CallDestination for branch in branches):
+        return "CALL"
+    # An indirect call (`call [slot]`) decodes to no branch. Only the lifted function tells it from a
+    # load, and lifting costs tens of milliseconds per function, so it is the last resort.
+    if f is not None and f.is_call_instruction(ea, arch):
+        return "CALL"
+    return "DATA"
 
 
 _EXPORTED = (SymbolBinding.GlobalBinding, SymbolBinding.WeakBinding)
@@ -580,32 +625,35 @@ def _plumbing(bv, f):
 
 
 def _code_refs(bv, ea):
-    """Code references to ea in address order; for a function, also those through its PLT entry or import slot."""
-    refs = list(bv.get_code_refs(ea))
+    """(reference, through) pairs of the code references to ea in address order; `through` marks one reaching a function through its PLT entry or import slot."""
+    refs = [(ref, False) for ref in bv.get_code_refs(ea)]
     # Binary Ninja gives a function, its PLT entry and its import slot one name, so by name only one
     # of the three can be asked about, and a call through the other two would never be found.
     f = bv.get_function_at(ea)
     if f is not None:
         entries, slots, inner = _plumbing(bv, f)
         for entry in entries:
-            refs += bv.get_code_refs(entry)
+            refs += ((ref, True) for ref in bv.get_code_refs(entry))
         for slot in slots:
             # A PLT entry's own jump through the slot is not a caller.
-            refs += (ref for ref in bv.get_code_refs(slot) if ref.function is None or ref.function.start not in inner)
+            refs += (
+                (ref, True)
+                for ref in bv.get_code_refs(slot)
+                if ref.function is None or ref.function.start not in inner
+            )
     # Binary Ninja returns references in no particular order. Functions that share an instruction
     # each reference from it.
-    return sorted(refs, key=lambda ref: ref.address)
+    return sorted(refs, key=lambda pair: pair[0].address)
 
 
 def xrefs_to(t):
-    """Cross-references to the target: [{"from", "type", "func"}], type CALL, CODE or DATA; code references to a function include those through its PLT entry or import slot."""
+    """Cross-references to the target: [{"from", "type", "func"}]; type CALL (a call), CODE (a jump) or DATA (any other use: a load, a store, its address taken); code references to a function include those through its PLT entry or import slot."""
     bv = _bv()
     ea = resolve(t)
     out = []
-    for ref in _code_refs(bv, ea):
+    for ref, _ in _code_refs(bv, ea):
         f = ref.function
-        call = f is not None and _is_call(f, ref.address, ref.arch)
-        out.append({"from": ref.address, "type": "CALL" if call else "CODE", "func": f.name if f is not None else None})
+        out.append({"from": ref.address, "type": _ref_type(f, ref.address, ref.arch), "func": f.name if f is not None else None})
     for source in bv.get_data_refs(ea):
         out.append({"from": source, "type": "DATA", "func": _func_name(source)})
     return sorted(out, key=lambda ref: ref["from"])
@@ -634,8 +682,9 @@ def xrefs_from(t):
     out = []
     for source, owner, arch in sources:
         if owner is not None:
-            targets = bv.get_code_refs_from(source, owner, arch)
-            kind = "CALL" if targets and _is_call(owner, source, arch) else "CODE"
+            # An indirect call through an unfilled slot "references" 0, outside the image.
+            targets = [target for target in bv.get_code_refs_from(source, owner, arch) if bv.is_valid_offset(target)]
+            kind = _ref_type(owner, source, arch or owner.arch) if targets else None
             for target in targets:
                 out.append({"to": target, "type": kind, "func": _func_name(target)})
         for target in bv.get_data_refs_from(source):
@@ -648,8 +697,14 @@ def _unique(names):
 
 
 def callers(t):
-    """Unique names of functions with code references to the target; for a function, also through its PLT entry or import slot."""
-    return _unique(ref.function.name for ref in _code_refs(_bv(), resolve(t)) if ref.function is not None)
+    """Unique names of functions that call or jump to the target; for a function, also those reaching it through its PLT entry or import slot."""
+    bv = _bv()
+    return _unique(
+        ref.function.name
+        for ref, through in _code_refs(bv, resolve(t))
+        # A load through the slot is how code without a PLT calls an import.
+        if ref.function is not None and (through or _ref_type(ref.function, ref.address, ref.arch) != "DATA")
+    )
 
 
 def _callee_address(bv, ea):
@@ -676,9 +731,15 @@ def _funcs():
 
 
 def functions(pattern=None):
-    """[(ea, name)] of all functions, optionally filtered by case-insensitive regex."""
+    """[(ea, name)] of all functions, optionally filtered by case-insensitive regex on the name or its demangled form."""
     rx = _regex(pattern)
-    return [(f.start, f.name) for f in _funcs() if rx is None or rx.search(f.name)]
+    # Names are the symbols' raw (mangled) ones; pseudocode shows C++ names demangled, so a pattern
+    # copied from it (`CdnServer::findFile`) is tried on that form too.
+    return [
+        (f.start, f.name)
+        for f in _funcs()
+        if rx is None or rx.search(f.name) or rx.search(f.symbol.short_name)
+    ]
 
 
 def _strings():
@@ -710,8 +771,43 @@ _IMPORT_TYPES = (
 _BUILTIN_NAMESPACES = ("BNINTERNALNAMESPACE", "BNEXTERNALNAMESPACE")
 
 
-def imports(pattern=None):
-    """[(ea, module, name)] of all imports, regex-filtered on "module!name"; module is "" when the format records none."""
+def _import_module(symbol):
+    module = str(symbol.namespace or "")
+    return "" if module in _BUILTIN_NAMESPACES else module
+
+
+def _pe_module_key(module):
+    return module.casefold().removesuffix(".dll")
+
+
+def _pe_import_address(bv, selector):
+    module, name = selector.split("!", 1)
+    wanted = _pe_module_key(module)
+    if not wanted or not name:
+        return None
+    # Use the name index, not a scan of the import table on every navigation or edit.
+    candidates = (
+        s for s in bv.get_symbols_by_raw_name(name)
+        if s.type in _IMPORT_TYPES and (owner := _import_module(s)) and _pe_module_key(owner) == wanted
+    )
+    symbol = min(candidates, key=lambda s: (_IMPORT_TYPES.index(s.type), s.address), default=None)
+    return symbol.address if symbol is not None else None
+
+
+def _macho_stub_ranges(sections):
+    return [(s.start, s.end) for s in sections if s.type == "SYMBOL_STUBS"]
+
+
+def _macho_import_role(kind, ea, stub_ranges):
+    if kind == SymbolType.ImportAddressSymbol:
+        return "pointer slot"
+    if kind == SymbolType.ImportedFunctionSymbol and any(start <= ea < end for start, end in stub_ranges):
+        return "call stub"
+    return None
+
+
+def _import_rows(pattern=None, *, macho_sites=None):
+    """Canonical (address, module, name) rows; only the Mach-O text view collects companion sites."""
     bv = _bv()
     rx = _regex(pattern)
     # An ELF import with a symbol version has a second extern symbol, `name@VERSION`. Elsewhere `@` is
@@ -723,24 +819,42 @@ def imports(pattern=None):
 
     # Only a name with an extern symbol is an import: the PLT and GOT entries of a library's own
     # functions carry the import symbol types too.
-    external = {bare(symbol.name) for symbol in bv.get_symbols_of_type(SymbolType.ExternalSymbol)}
+    externs = bv.get_symbols_of_type(SymbolType.ExternalSymbol)
+    external = {bare(symbol.name) for symbol in externs}
+    stub_ranges = _macho_stub_ranges(bv.sections.values()) if macho_sites is not None else ()
     found = {}
     named = set()
     for kind in _IMPORT_TYPES:
-        for symbol in bv.get_symbols_of_type(kind):
+        symbols = externs if kind == SymbolType.ExternalSymbol else bv.get_symbols_of_type(kind)
+        for symbol in symbols:
             name = bare(symbol.name)
             if name not in external:
                 continue
-            module = str(symbol.namespace or "")
-            if module in _BUILTIN_NAMESPACES:
-                module = ""
+            module = _import_module(symbol)
             # The extern-section copy of an import that is already listed under its module.
             if not module and kind == SymbolType.ExternalSymbol and name in named:
                 continue
-            found.setdefault((module, name), symbol.address)
-        named.update(name for _, name in found)
-    out = [(ea, module, name) for (module, name), ea in found.items() if rx is None or rx.search(f"{module}!{name}")]
-    return sorted(out)
+            if kind != SymbolType.ExternalSymbol:
+                named.add(name)
+            key = (module, name)
+            previous = found.get(key)
+            # Prefer the first kind in _IMPORT_TYPES, then the lowest address within that kind.
+            if previous is None or (kind == previous.type and symbol.address < previous.address):
+                found[key] = symbol
+            if macho_sites is not None and (role := _macho_import_role(kind, symbol.address, stub_ranges)):
+                macho_sites[key][symbol.address] = role
+    out = [
+        (symbol.address, module, name)
+        for (module, name), symbol in found.items()
+        if rx is None or rx.search(f"{module}!{name}") or rx.search(f"{module}!{bare(symbol.short_name)}")
+    ]
+    out.sort()
+    return out
+
+
+def imports(pattern=None):
+    """[(ea, module, name)] of all imports, regex-filtered on "module!name" and its demangled form; module is "" when the format records none."""
+    return _import_rows(pattern)
 
 
 def _exports():
@@ -963,19 +1077,47 @@ def _perm(segment):
     )
 
 
+_ElfHeader = collections.namedtuple("_ElfHeader", "endian machine has_sections")
+
+
+def _elf_header(bv):
+    """The fields of the ELF header `bv` was loaded from that Binary Ninja does not expose, or None for another format."""
+    if bv.view_type != "ELF":
+        return None
+    data = bv.file.raw.read(0, 0x30)
+    if len(data) < 0x30 or data[:4] != b"\x7fELF":
+        return None
+    order = "big" if data[5] == 2 else "little"
+    # e_shoff is 0 when there is no section table; it sits at 0x28 in ELF64 and 0x20 in ELF32.
+    shoff = data[0x28:0x30] if data[4] == 2 else data[0x20:0x24]
+    return _ElfHeader(
+        Endianness.BigEndian if order == "big" else Endianness.LittleEndian,
+        int.from_bytes(data[18:20], order),
+        int.from_bytes(shoff, order) != 0,
+    )
+
+
 def _regions():
-    """(name, start, end, perm, class) per section, or per segment when the view has no sections."""
+    """(name, start, end, perm, class) per section, or per segment when the file has no section table."""
     bv = _bv()
     sections = sorted(bv.sections.values(), key=lambda s: (s.start, s.name))
-    if sections:
-        return [
-            (s.name, s.start, s.end, _perm(bv.get_segment_at(s.start)), _SECTION_CLASSES.get(s.semantics, ""))
-            for s in sections
-        ]
-    return [
-        (f"seg{i}", s.start, s.end, _perm(s), "CODE" if s.executable else "DATA")
-        for i, s in enumerate(sorted(bv.segments, key=lambda s: s.start))
+    segments = [] if sections else list(bv.segments)
+    header = _elf_header(bv)
+    if header is not None and not header.has_sections:
+        # Binary Ninja makes sections up for an ELF without a section table: some from its program
+        # headers (`.dynamic`, `.got_recovered_…`), inside the segments, and external ones in memory
+        # of their own (`.synthetic_builtins`). The segments are the layout; only the latter add to it.
+        sections = [s for s in sections if s.semantics == SectionSemantics.ExternalSectionSemantics]
+        segments = [s for s in bv.segments if not any(x.start <= s.start and s.end <= x.end for x in sections)]
+    regions = [
+        (s.name, s.start, s.end, _perm(bv.get_segment_at(s.start)), _SECTION_CLASSES.get(s.semantics, ""))
+        for s in sections
     ]
+    regions += [
+        (f"seg{i}", s.start, s.end, _perm(s), "CODE" if s.executable else "DATA")
+        for i, s in enumerate(sorted(segments, key=lambda s: s.start))
+    ]
+    return sorted(regions, key=lambda region: (region[1], region[0]))
 
 
 def _view_overview():
@@ -1006,8 +1148,16 @@ def _view_overview():
 
 
 def _view_imports():
-    # ELF records no module per import: print the bare name rather than `!name`.
-    return _text(f"0x{ea:x}  {module}!{name}" if module else f"0x{ea:x}  {name}" for ea, module, name in imports())
+    sites = collections.defaultdict(dict) if _bv().view_type == "Mach-O" else None
+    lines = []
+    for ea, module, name in _import_rows(macho_sites=sites):
+        label = f"{module}!{name}" if module else name
+        if sites is not None and (locations := sites.get((module, name))):
+            parts = [locations[ea]] if ea in locations else []
+            parts.extend(f"{role} {_hex(addr)}" for addr, role in sorted(locations.items()) if addr != ea)
+            label += f"  [{'; '.join(parts)}]"
+        lines.append(f"{_hex(ea)}  {label}")
+    return _text(lines)
 
 
 def _view_exports():
@@ -1021,7 +1171,20 @@ def _view_strings():
 def _view_xrefs(target):
     ea = resolve(target)
     refs = xrefs_to(ea)
-    lines = [f"xrefs to {name_of(ea)} (0x{ea:x}): {len(refs)}"]
+    bv = _bv()
+    name, where = name_of(ea), _hex(ea)
+    if bv.view_type == "Mach-O":
+        stub_ranges = _macho_stub_ranges(bv.get_sections_at(ea))
+        for symbol in bv.get_symbols(ea, 1):
+            if role := _macho_import_role(symbol.type, ea, stub_ranges):
+                where += f", {role}"
+                break
+    elif bv.view_type == "PE":
+        for symbol in bv.get_symbols_of_type(SymbolType.ImportAddressSymbol, ea, 1):
+            if module := _import_module(symbol):
+                name = f"{module}!{symbol.name}"
+                break
+    lines = [f"xrefs to {name} ({where}): {len(refs)}"]
     for ref in refs:
         lines.append(f"0x{ref['from']:x}  {ref['type']}  in {ref['func'] or '-'}")
     return _text(lines)
@@ -1052,6 +1215,17 @@ def _load(path):
     return bv
 
 
+def _missing_architecture(bv):
+    """The ELF machine number Binary Ninja has no architecture for, or None.
+
+    Binary Ninja still loads such a file: as x86, with its program headers misread.
+    """
+    header = _elf_header(bv)
+    if header is None or binaryninja.BinaryViewType["ELF"].get_arch(header.machine, header.endian) is not None:
+        return None
+    return header.machine
+
+
 def _create_database(binary, database):
     """Analyze `binary` and publish the result as `database`."""
     # The store treats any `.bndb` as a finished database, so the file only takes that name once
@@ -1060,6 +1234,10 @@ def _create_database(binary, database):
     bv = _load(binary)
     try:
         try:
+            machine = _missing_architecture(bv)
+            if machine is not None:
+                # User plugins, which is where another architecture would come from, are not loaded.
+                raise RuntimeError(f"Binary Ninja has no architecture for {binary}: ELF machine {machine}")
             _wait_analysis(bv)
             if not bv.create_database(part):
                 raise RuntimeError(f"cannot create database {database}")
@@ -1174,6 +1352,15 @@ def _in_undo_span(body):
         raise
 
 
+def _exec_traceback(e):
+    """The traceback of an exception out of exec code, from that code's first frame on: the worker's own frames above it are noise."""
+    tb = e.__traceback__
+    while tb is not None and tb.tb_frame.f_code.co_filename != _EXEC_FILE:
+        tb = tb.tb_next
+    # A SyntaxError comes from the parse, before any frame of the code; it names the line itself.
+    return "".join(traceback.format_exception(type(e), e, tb))
+
+
 def _rpc_exec(params):
     global _EXEC_SINCE_SAVE
     _bv()
@@ -1186,6 +1373,8 @@ def _rpc_exec(params):
     def run():
         # The wait sits inside the error boundary: an interrupt during analysis comes back as `error`.
         wait_analysis()
+        # Tracebacks then quote the failing line; an entry without an mtime is never evicted as stale.
+        linecache.cache[_EXEC_FILE] = (len(code), None, code.splitlines(True), _EXEC_FILE)
         tree = ast.parse(code, _EXEC_FILE, "exec")
         last = None
         if tree.body and isinstance(tree.body[-1], ast.Expr):
@@ -1205,8 +1394,8 @@ def _rpc_exec(params):
         value = _in_undo_span(run)
     except KeyboardInterrupt:
         error = "KeyboardInterrupt: interrupted (timeout or cancel)"
-    except BaseException:
-        error = traceback.format_exc()
+    except BaseException as e:
+        error = _exec_traceback(e)
     finally:
         # Restored here and not by a `with` in `run`: the span has stopped accepting interrupts, so
         # nothing can skip this.

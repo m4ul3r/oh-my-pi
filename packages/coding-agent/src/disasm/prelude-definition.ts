@@ -184,7 +184,7 @@ export function createDsmPrelude(session: ToolSession): HostEvalPreludeDefinitio
 			case "get": {
 				if (params.ref === undefined) {
 					const dbs = await openDatabases();
-					if (dbs.length === 0) throw notOpen();
+					if (dbs.length === 0) throw new ToolError("No database is open; open one with dsm.open(path).");
 					if (dbs.length > 1)
 						throw new ToolError(
 							`Multiple databases open (${dbs.map(db => db.id).join(", ")}); pass dsm.get(ref).`,
@@ -206,12 +206,16 @@ export function createDsmPrelude(session: ToolSession): HostEvalPreludeDefinitio
 					const absolutePath = resolveToCwd(path, session.cwd);
 					const stat = await fs.stat(absolutePath).catch(() => null);
 					active(backend);
-					if (!stat?.isFile()) throw notOpen();
-					const loc = await locateDatabase(DISASM_BACKENDS[backend], absolutePath, { arch });
-					active(backend);
-					db = await findOpenDatabase(backend, loc.id);
+					if (stat?.isFile()) {
+						const loc = await locateDatabase(DISASM_BACKENDS[backend], absolutePath, { arch });
+						active(backend);
+						db = await findOpenDatabase(backend, loc.id);
+					}
 				}
-				if (!db) throw notOpen();
+				if (!db)
+					throw new ToolError(
+						`No open database matches ${ref}; dsm.list() shows the open ones, dsm.open(path) opens one.`,
+					);
 				return remember(db);
 			}
 			case "open": {
@@ -223,13 +227,14 @@ export function createDsmPrelude(session: ToolSession): HostEvalPreludeDefinitio
 				const { path, arch } = splitSliceRef(params.path);
 				const absolutePath = resolveToCwd(path, session.cwd);
 				const stat = await fs.stat(absolutePath).catch(() => null);
-				const databaseBackend = stat?.isFile() ? databaseOwner(absolutePath) : undefined;
+				if (!stat) throw new ToolError(`No such file: ${params.path}`);
+				const databaseBackend = stat.isFile() ? databaseOwner(absolutePath) : undefined;
 				if (databaseBackend && databaseBackend.id !== backend) {
 					throw new ToolError(
 						`${databaseBackend.label} database ${params.path} cannot be opened with the active ${DISASM_BACKENDS[backend].label} backend; set disassembler.backend to ${databaseBackend.id}.`,
 					);
 				}
-				if (!stat?.isFile() || (!databaseBackend && !(await isExecutableFile(absolutePath)))) {
+				if (!stat.isFile() || (!databaseBackend && !(await isExecutableFile(absolutePath)))) {
 					throw new ToolError(`Not an executable or supported database: ${params.path}`);
 				}
 				active(backend);

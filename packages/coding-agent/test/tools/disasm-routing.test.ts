@@ -115,6 +115,11 @@ describe("read routing of a SQLite-format disassembler database", () => {
 	});
 });
 
+it("routes an extensionless executable's view to local analysis without an MCP server", async () => {
+	await fixture("program", Uint8Array.of(0x7f, 0x45, 0x4c, 0x46));
+	await expect(read("program:overview")).rejects.toThrow("set disassembler.backend");
+});
+
 describe("database ownership in read", () => {
 	const overview = (backend: DisasmBackendId, absolutePath: string) =>
 		readBinary(session, { backend, absolutePath, view: "overview" }, parseSel(undefined));
