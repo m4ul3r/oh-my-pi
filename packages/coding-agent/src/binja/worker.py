@@ -558,7 +558,10 @@ def hlil(t):
 def pseudocode(t, addresses=False):
     """Pseudo C, optionally with source instruction addresses; falls back to disassembly."""
     f = func(t)
-    header = f"// {f.name} @ 0x{f.start:x}-0x{_func_end(f):x}"
+    header = [f"// {f.name} @ 0x{f.start:x}-0x{_func_end(f):x}"]
+    # Binary Ninja renders address notes in the body, but not function documentation.
+    if doc := f.comment:
+        header.extend(f"/// {line}" if line else "///" for line in doc.splitlines())
     try:
         # Both are generated on demand: a reopened database has neither cached.
         hlil = f.hlil
@@ -566,12 +569,12 @@ def pseudocode(t, addresses=False):
         if hlil is None or pseudo_c is None:
             # Functions over the size or time limits are skipped; the reason says which limit.
             why = f": Binary Ninja skipped analysis ({f.analysis_skip_reason.name})" if f.analysis_skipped else ""
-            return _text([header, f"// decompilation unavailable{why}; showing disassembly", *_asm_lines(f)])
+            return _text([*header, f"// decompilation unavailable{why}; showing disassembly", *_asm_lines(f)])
         prototype = _prototype(f)
         body = [_addressed(line) if addresses else str(line).rstrip() for line in pseudo_c.get_linear_lines(hlil.root)]
     except Exception as e:
-        return _text([header, f"// decompilation failed: {e}; showing disassembly", *_asm_lines(f)])
-    return _text([header, prototype, *body])
+        return _text([*header, f"// decompilation failed: {e}; showing disassembly", *_asm_lines(f)])
+    return _text([*header, prototype, *body])
 
 
 # A tail jump (`jmp free`, a PLT entry's `jmp [slot]`) is a call instruction to Binary Ninja; IDA and

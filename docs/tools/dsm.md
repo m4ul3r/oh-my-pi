@@ -68,6 +68,7 @@ Use `await using db = await dsm.open(path);` in JavaScript or `async with dsm.op
 ### Binary Ninja
 
 - `db.view("main:addresses")` labels pseudocode with instruction addresses. Use `main:mlil` and `main:hlil` for medium- and high-level IL.
+- Both pseudocode views show function documentation as `///` lines above the prototype, separate from any inline address notes. Documentation also appears when the view falls back to disassembly.
 - `db.makeFunction(target)` returns an existing entry unchanged and rejects addresses inside a function, data, and non-executable regions. Only use `db.makeFunction(target, { force: true })` (Python `await db.make_function(target, force=True)` or `make_function(target, force=True)` inside `exec`) for an intentional split or data conversion. Removing the new function may not restore the old boundaries.
 - `db.functionInfo(target)` (Python `function_info`) returns the containing function's `ea`, exclusive `end`, byte `size`, `ranges`, `name`, `aliases`, `prototype`, `analysis` (skipped/reason), and `locals` (id/name/type).
 - `db.references(target)` returns incoming references. Use `{ direction: "from" }` (Python `direction="from"`) for outgoing references, including the whole body at a function entry. Each row gives actual hex `from` and `to` addresses, `type`, and the opposite function's name (`func`).

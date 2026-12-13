@@ -371,8 +371,9 @@ missing`;
 			expect(worker.needsSave).toBe(false);
 			// No input file sits beside an in-place database: it reports the digests of the file it was created from.
 			expect(await view(worker, "overview")).toContain(`sha256 ${sha256}\n`);
-			expect((await view(worker, "pseudocode", "omp_kept")).split("\n").slice(0, 2)).toEqual([
+			expect((await view(worker, "pseudocode", "omp_kept")).split("\n").slice(0, 3)).toEqual([
 				expect.stringMatching(new RegExp(`^// omp_kept @ 0x${edited[0]}-0x[0-9a-f]+$`)),
+				"/// omp note",
 				"int32_t omp_kept(int32_t a, char* b)",
 			]);
 			const persisted = await exec(
@@ -412,6 +413,14 @@ missing`;
 			await worker.request("comment", { target, scope: "local", text: "instruction" });
 			await worker.request("comment", { target, text: "documentation" });
 			expect((await exec(worker, readEntry)).value).toBe("('documentation', 'instruction', 'view')");
+			await worker.request("comment", { target, scope: "function", text: "first line\n\nsecond line" });
+			for (const kind of ["pseudocode", "addresses"]) {
+				const text = await view(worker, kind, target);
+				expect(text.split("\n").slice(1, 4)).toEqual(["/// first line", "///", "/// second line"]);
+			}
+			await worker.request("comment", { target, scope: "function", text: "" });
+			expect(await view(worker, "pseudocode", target)).not.toContain("first line");
+			expect((await exec(worker, readEntry)).value).toBe("('', 'instruction', 'view')");
 			const changed = await exec(
 				worker,
 				[
@@ -558,6 +567,7 @@ await db.setType("helper", "int helper(int count)");
 const local = await db.renameLocal("helper", "count", "units");
 await db.setLocalType("helper", local.id, "uint32_t");
 const info = await db.functionInfo("helper");
+await db.comment("helper", "Add the catalog offset");
 const inside = (await db.view("helper:asm:2")).split(" ")[0];
 let rejected;
 try { await db.makeFunction(inside); } catch (error) { rejected = error.message; }
@@ -591,6 +601,7 @@ await Bun.write(${JSON.stringify(reportPath)}, JSON.stringify({info,refs,result,
 async with dsm.open("libfix.so") as db:
     info = await db.function_info("helper")
     assert "uint32_t units" in info["prototype"], info
+    assert "/// Add the catalog offset" in await db.view("helper:addresses")
     assert (await db.make_function("helper"))["ea"] == info["ea"]
     refs = await db.references("helper")
     assert any(r["func"] == "api" and r["type"] == "CALL" for r in refs), refs
@@ -609,6 +620,9 @@ async with dsm.open("libfix.so") as db:
 				const opened = await prelude.invoke({ action: "open", path: library }, { session, toolCallId: "open" });
 				expect(opened.isError).not.toBe(true);
 				const result = await new ReadTool(session).execute("read", { path: "libfix.so:helper:addresses:raw" });
+				expect(result.content).toContainEqual(
+					expect.objectContaining({ text: expect.stringContaining("/// Add the catalog offset") }),
+				);
 				expect(result.content).toContainEqual(
 					expect.objectContaining({ text: expect.stringMatching(/^0x[\da-f]+ +.*quantity/m) }),
 				);
@@ -689,14 +703,16 @@ async with dsm.open("libfix.so") as db:
 		async () => {
 			const { worker } = await store();
 			const skip = [
+				"comment('_start', 'startup documentation')",
 				"from binaryninja.enums import FunctionAnalysisSkipOverride",
 				"func('_start').analysis_skip_override = FunctionAnalysisSkipOverride.AlwaysSkipFunctionAnalysis",
 				"wait_analysis()",
 			].join("\n");
 			expect((await exec(worker, skip)).error).toBeNull();
 
-			const [header, reason, ...body] = (await view(worker, "pseudocode", "_start")).split("\n");
+			const [header, doc, reason, ...body] = (await view(worker, "pseudocode", "_start")).split("\n");
 			expect(header).toStartWith("// _start @ 0x");
+			expect(doc).toBe("/// startup documentation");
 			expect(reason).toContain("AlwaysSkipReason");
 			expect(body.join("\n")).toBe(await view(worker, "asm", "_start"));
 			expect(await worker.request("function_info", { target: "_start" })).toMatchObject({
