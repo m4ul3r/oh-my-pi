@@ -369,6 +369,48 @@ missing`;
 	);
 
 	it(
+		"edits and clears only the selected comment scope, including at a function entry",
+		async () => {
+			const { worker, reopen } = await store();
+			expect(worker.info.scopedComments).toBe(true);
+			const target = "_start";
+			const readEntry = [
+				"f = func('_start')",
+				"f.comment, f.get_comment_at(f.start), bv.get_comment_at(f.start)",
+			].join("\n");
+			await worker.request("comment", { target, scope: "global", text: "view" });
+			await worker.request("comment", { target, scope: "local", text: "instruction" });
+			await worker.request("comment", { target, text: "documentation" });
+			expect((await exec(worker, readEntry)).value).toBe("('documentation', 'instruction', 'view')");
+			const changed = await exec(
+				worker,
+				[
+					"comment('_start', 'updated')",
+					"comment('_start', '', scope='local')",
+					"inside = f.start + bv.get_instruction_length(f.start)",
+					"comment(inside, 'second instruction')",
+					"data = bv.sections['.data'].start",
+					"comment(data, 'data note')",
+					"f.get_comment_at(inside), bv.get_comment_at(data)",
+				].join("\n"),
+			);
+			expect(changed.error).toBeNull();
+			expect(changed.value).toBe("('second instruction', 'data note')");
+			expect((await exec(worker, readEntry)).value).toBe("('updated', '', 'view')");
+			await worker.request("comment", { target, scope: "function", text: "final" });
+			await worker.request("comment", { target, scope: "global", text: "" });
+			await expect(worker.request("comment", { target, scope: "both", text: "bad" })).rejects.toThrow(/scope/);
+			expect((await exec(worker, "comment(inside, 'bad', scope='function')")).error).toContain("function entry");
+			expect((await exec(worker, "comment(data, 'bad', scope='local')")).error).toContain("containing");
+			await finish(worker, true);
+			const saved = await reopen();
+			expect((await exec(saved, readEntry)).value).toBe("('final', '', '')");
+			await finish(saved);
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it(
 		"retains edits across reconnect, discards on close, and saves on SIGTERM",
 		async () => {
 			const staged = await store();

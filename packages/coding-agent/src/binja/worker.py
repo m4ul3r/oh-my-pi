@@ -789,17 +789,30 @@ def rename(t, name):
     return {"ea": _hex(ea), "old": old, "new": name_of(ea)}
 
 
-def comment(t, text, repeatable=False):
-    """Set a comment at the target (the function's own address comment inside a function), and the function comment at a function start; `repeatable` has no Binary Ninja equivalent and is ignored."""
+def comment(t, text, repeatable=False, scope=None):
+    """Write one scope: function (entry documentation), local (function address), or global (view address). Defaults to function at entry, local inside, global elsewhere. repeatable is ignored."""
     bv = _bv()
     ea = resolve(t)
-    owner = _function_containing(ea)
-    if owner is not None:
+    owner = None if scope == "global" else _function_containing(ea)
+    if scope is None:
+        scope = "global" if owner is None else "function" if ea == owner.start else "local"
+    if scope == "function":
+        if owner is None or owner.start != ea:
+            raise ValueError(f"function comments require a function entry at {_hex(ea)}")
+        owner.comment = text
+        observed = owner.comment
+    elif scope == "local":
+        if owner is None:
+            raise ValueError(f"local comments require a function containing {_hex(ea)}")
         owner.set_comment_at(ea, text)
-        if owner.start == ea:
-            owner.comment = text
-    else:
+        observed = owner.get_comment_at(ea)
+    elif scope == "global":
         bv.set_comment_at(ea, text)
+        observed = bv.get_comment_at(ea)
+    else:
+        raise ValueError("comment scope must be 'function', 'local', or 'global'")
+    if (observed or "") != text:
+        raise ValueError(f"{scope} comment did not persist at {_hex(ea)}")
     return {"ea": _hex(ea)}
 
 
@@ -1113,6 +1126,7 @@ def _open_info():
         "format": bv.view_type,
         "arch": _arch(),
         "bitness": bv.address_size * 8,
+        "scopedComments": True,
     }
 
 
@@ -1259,7 +1273,9 @@ _METHODS = {
     "view": _rpc_view,
     "exec": _rpc_exec,
     "rename": _mutation(lambda params: rename(params["target"], params["name"])),
-    "comment": _mutation(lambda params: comment(params["target"], params["text"], params.get("repeatable", False))),
+    "comment": _mutation(lambda params: comment(
+        params["target"], params["text"], params.get("repeatable", False), params.get("scope")
+    )),
     "set_type": _mutation(lambda params: set_type(params["target"], params["decl"])),
     "make_function": _mutation(lambda params: make_function(params["target"])),
     "save": _rpc_save,
