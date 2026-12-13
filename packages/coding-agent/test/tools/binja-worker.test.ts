@@ -5,12 +5,19 @@ import * as path from "node:path";
 import { $ } from "bun";
 import { binjaPythonDir, locateBinjaInstall } from "@oh-my-pi/pi-coding-agent/binja/install";
 import { BINJA_PROBE, BINJA_PROBE_TIMEOUT_MS, buildBinjaEnv } from "@oh-my-pi/pi-coding-agent/binja/runtime";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { DISASM_BACKENDS, type WorkerRuntime } from "@oh-my-pi/pi-coding-agent/disasm/backend";
+import { createDsmPrelude, releaseDsmReferences } from "@oh-my-pi/pi-coding-agent/disasm/prelude-definition";
 import type { DatabaseLocation } from "@oh-my-pi/pi-coding-agent/disasm/store";
 import { DisasmWorker, type WorkerRequestOptions } from "@oh-my-pi/pi-coding-agent/disasm/supervisor";
+import { resetVmContext } from "@oh-my-pi/pi-coding-agent/eval/js/context-manager";
+import { executeJs } from "@oh-my-pi/pi-coding-agent/eval/js/executor";
+import { executePython } from "@oh-my-pi/pi-coding-agent/eval/py/executor";
+import type { ToolSession } from "@oh-my-pi/pi-coding-agent/sdk";
+import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { IpcConnection } from "@oh-my-pi/pi-natives";
-import { acquireFileLock, TempDir } from "@oh-my-pi/pi-utils";
-import { waitFor } from "../fixtures/daemon-harness";
+import { acquireFileLock, getAgentDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import { IsolatedDaemon, waitFor } from "../fixtures/daemon-harness";
 
 const BACKEND = DISASM_BACKENDS.binja;
 /** A small dynamically linked ELF: analysis takes well under a second. */
@@ -500,6 +507,8 @@ int second(int n) { return scale(n); }`,
 			await $`${cxx} -O0 -o labels a.cpp b.cpp`.cwd(src).quiet();
 			const { worker } = await store(path.join(src, "labels"));
 			expect((await exec(worker, `len(functions('^shop::pack$'))`)).value).toBe("2");
+			const info = await worker.request<{ aliases: string[] }>("function_info", { target: "_ZN4shop4packEi" });
+			expect(info.aliases).toContain("shop::pack");
 			await expect(view(worker, "xrefs", "shop::pack")).rejects.toThrow(/ambiguous.*0x[\da-f]+, 0x/);
 			const ambiguous = { target: "scale", text: "which one?" };
 			await expect(worker.request("comment", ambiguous)).rejects.toThrow(/ambiguous.*0x[\da-f]+, 0x/);
@@ -512,6 +521,90 @@ func(a).comment, func(b).comment, func('main').name`,
 			);
 			expect(addresses.value).toBe("('', 'second only', 'main')");
 			await finish(worker);
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it.skipIf(!cc)(
+		"reads addressed views, edits locals by name and id and reopens them across real eval kernels",
+		async () => {
+			const library = await buildLibrary();
+			await using daemon = await IsolatedDaemon.create();
+			const oldDir = getAgentDir();
+			const sessionId = `dsm-live-${crypto.randomUUID()}`;
+			const session: ToolSession = {
+				cwd: path.dirname(library),
+				hasUI: false,
+				getSessionFile: () => null,
+				getSessionSpawns: () => null,
+				settings: Settings.isolated({ "disassembler.backend": "binja", "binja.python": runtime?.pythonPath }),
+			};
+			const prelude = createDsmPrelude(session);
+			session.getEvalPreludes = () => [prelude];
+			setAgentDir(daemon.dir);
+			try {
+				const reportPath = tmp.join("report.json");
+				const js = await executeJs(
+					`
+await using db = await dsm.open("libfix.so");
+await db.setType("helper", "int helper(int count)");
+const local = await db.renameLocal("helper", "count", "units");
+await db.setLocalType("helper", local.id, "uint32_t");
+const info = await db.functionInfo("helper");
+const saved = await db.save();
+await using copy = await dsm.open(saved.path);
+if (copy.handle() !== db.handle()) throw new Error("opened a second writer");
+const refs = await db.references("api", {direction:"from"});
+const result = await db.exec("[(1, True), {'ok': None}]", {structured:true});
+await Bun.write(${JSON.stringify(reportPath)}, JSON.stringify({info,refs,result}));`,
+					{ cwd: session.cwd, sessionId, session },
+				);
+				expect(js.exitCode, js.output).toBe(0);
+				const report = await Bun.file(reportPath).json();
+				expect(report.info).toMatchObject({
+					prototype: expect.stringContaining("uint32_t units"),
+					ranges: expect.arrayContaining([
+						expect.objectContaining({ start: report.info.ea, end: report.info.end }),
+					]),
+					analysis: { skipped: false, reason: null },
+					locals: expect.arrayContaining([expect.objectContaining({ name: "units", type: "uint32_t" })]),
+				});
+				expect(
+					report.refs
+						.filter((ref: { type: string }) => ref.type === "CALL")
+						.map((ref: { func: string }) => ref.func),
+				).toEqual(["puts", "dep_fn", "helper"]);
+				expect(report.result).toEqual({ output: "", value: [[1, true], { ok: null }], error: null });
+				const py = await executePython(
+					`
+async with dsm.open("libfix.so") as db:
+    info = await db.function_info("helper")
+    assert "uint32_t units" in info["prototype"], info
+    refs = await db.references("helper")
+    assert any(r["func"] == "api" and r["type"] == "CALL" for r in refs), refs
+    assert (await db.exec("references('helper')", structured=True))["value"] == refs
+    await db.rename_local("helper", "units", "quantity")
+    await db.set_local_type("helper", "quantity", "int32_t")
+    for kind in ("addresses", "hlil", "mlil"):
+        lines = (await db.view("helper:" + kind)).splitlines()
+        assert any(line.startswith("0x") and "quantity" in line for line in lines), lines
+        assert (await db.view("helper:" + kind + ":1-2")).splitlines() == lines[:2]
+    print((await db.function_info("helper"))["prototype"])`,
+					{ cwd: session.cwd, sessionId, toolSession: session, kernelMode: "per-call" },
+				);
+				expect(py.exitCode, py.output).toBe(0);
+				expect(py.output).toContain("int32_t quantity");
+				const opened = await prelude.invoke({ action: "open", path: library }, { session, toolCallId: "open" });
+				expect(opened.isError).not.toBe(true);
+				const result = await new ReadTool(session).execute("read", { path: "libfix.so:helper:addresses:raw" });
+				expect(result.content).toContainEqual(
+					expect.objectContaining({ text: expect.stringMatching(/^0x[\da-f]+ +.*quantity/m) }),
+				);
+			} finally {
+				setAgentDir(oldDir);
+				await releaseDsmReferences(session);
+				await resetVmContext(sessionId);
+			}
 		},
 		TEST_TIMEOUT_MS,
 	);
@@ -552,6 +645,20 @@ func(a).comment, func(b).comment, func('main').name`,
 			const bySlot = await view(worker, "xrefs", slot);
 			expect(bySlot).toMatch(/^0x[0-9a-f]+ {2}CODE {2}in puts$/m);
 			expect(bySlot).toMatch(/^0x[0-9a-f]+ {2}CALL {2}in direct$/m);
+			const refs = await worker.request<{ from: string; to: string; func: string }[]>("references", {
+				target: "puts",
+			});
+			const direct = refs.find(ref => ref.func === "direct");
+			expect(direct?.to).toBe(slot);
+			expect(refs.find(ref => ref.func === "api")?.to).not.toBe(slot);
+			const outgoing = await worker.request("references", { target: "direct", direction: "from" });
+			expect(outgoing).toContainEqual(expect.objectContaining({ from: direct?.from, to: slot, type: "CALL" }));
+			const failed = await worker.request<ExecResult>("exec", {
+				code: `rename('api', 'not_applied')\n{'addr': 2**63}`,
+				structured: true,
+			});
+			expect(failed.error).toContain("safe JSON range");
+			expect((await exec(worker, "func('api').name")).value).toBe("'api'");
 
 			// From the other end: `api` makes three calls, and `tail` only jumps.
 			const codeRefs = (target: string) =>
@@ -580,6 +687,9 @@ func(a).comment, func(b).comment, func('main').name`,
 			expect(header).toStartWith("// _start @ 0x");
 			expect(reason).toContain("AlwaysSkipReason");
 			expect(body.join("\n")).toBe(await view(worker, "asm", "_start"));
+			expect(await worker.request("function_info", { target: "_start" })).toMatchObject({
+				analysis: { skipped: true, reason: "AlwaysSkipReason" },
+			});
 			await finish(worker);
 		},
 		TEST_TIMEOUT_MS,

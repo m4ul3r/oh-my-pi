@@ -36,7 +36,7 @@
 - IDA install lookup: `ida.installDir` when set (authoritative), else `$IDADIR`, `Paths.ida-install-dir` in `ida-config.json`, else standard install locations. `ida.python` overrides the interpreter, which must import `ida_domain` and `idapro`.
 - Ghidra install lookup: `ghidra.installDir` (Ghidra 12+), else `$GHIDRA_INSTALL_DIR`, else Homebrew prefixes, else a managed download of Ghidra 12.2 under the omp data dir. A JDK 25+ comes from `JAVA_HOME` or a managed Temurin JDK 25 download. `ghidra.python` overrides the interpreter (must import `pyghidra`); otherwise a managed venv is built from the install's bundled wheels. Provisioning is lazy: it happens on first analysis, never on bare reads.
 - Binary Ninja install lookup: `binja.installDir` when set (authoritative; the core-library directory or the macOS `.app` bundle), else `$BN_INSTALL_DIR`, the `lastrun` file in the Binary Ninja user folder, else the default install locations. `binja.python` overrides the interpreter; otherwise the first Python 3 that can import `binaryninja` from the install's API directory is used. Headless use needs a license that permits it. `BN_LICENSE` is never passed to workers: they read `license.dat` in the user folder (`$BN_USER_DIRECTORY` when set). User and repository plugins are disabled in workers.
-- Approval tiers: `list`, `get`, `view` → read; `exec` → exec; every other action → write.
+- Approval tiers: `list`, `owned`, `get`, `view`, `function_info`, `references` → read; `exec` → exec; every other action → write.
 
 ## API
 
@@ -47,6 +47,8 @@ Every call returns a promise. JavaScript and Python expose the same methods; Pyt
 | `dsm.open(path)`                       | Open (or create) a database for an executable, a `<bin>:@<arch>` universal slice, an existing IDA `.i64`/`.idb` or Binary Ninja `.bndb`, or a portable `db.handle()` string. Returns a handle. |
 | `dsm.list()`                           | Descriptors of every open database for the active backend, with portable `handle` strings and live reference counts.                                                 |
 | `dsm.get(id?)`                         | Attach to an already-open database; `id` may be omitted only when exactly one is open.                                                                               |
+| `dsm.owned()`                          | List this session's individual acquisitions, each with a distinct `reference`. |
+| `dsm.release(reference, { save = true })` | Release just that acquisition, even if its variable was overwritten. |
 | `db.view(view = "overview")`           | Rendered view using the `read` suffix grammar: `overview`, `<func\|0xaddr>` (pseudocode), `<func>:asm`, `imports`, `exports`, `strings`, `xrefs:<func\|0xaddr>`.       |
 | `db.exec(code, { timeout })`           | Run Python in the backend worker. Returns `{ output, value, error }`.                                                                                                 |
 | `db.rename(target, name)`              | Rename a symbol/address.                                                                                                                                              |
@@ -57,7 +59,20 @@ Every call returns a promise. JavaScript and Python expose the same methods; Pyt
 | `db.close({ save = true })`            | Release this handle's reference; the final release closes the database.                                                                                              |
 | `db.handle()`                          | Portable string bound to this live database incarnation, for passing to subagents.                                                                                  |
 
-Handles expose `id`, `backend`, `ref`, `path`, and `info`. Targets accept a symbol name, `0x` string, or integer address. Reserved view names win over same-named symbols; use an address for those.
+Handles expose `id`, `backend`, `ref`, `path`, `info`, and a session-local `reference`. Targets accept a symbol name, `0x` string, or integer address. Reserved view names win over same-named symbols; use an address for those.
+
+Use `await using db = await dsm.open(path);` in JavaScript or `async with dsm.open(path) as db:` in Python to close on scope exit, even on error. Both also support `dsm.get`. They request a save unless you explicitly close with `save: false` first. Reopening a managed database by its canonical saved path attaches to the same unit.
+
+`db.view("main:asm:3-8")` selects exact lines without display context. It supports `read` line ranges, lists, and tails; add `:raw` to retain the last selected line's terminator.
+
+### Binary Ninja
+
+- `db.view("main:addresses")` labels pseudocode with instruction addresses. Use `main:mlil` and `main:hlil` for medium- and high-level IL.
+- `db.functionInfo(target)` (Python `function_info`) returns the containing function's `ea`, exclusive `end`, byte `size`, `ranges`, `name`, `aliases`, `prototype`, `analysis` (skipped/reason), and `locals` (id/name/type).
+- `db.references(target)` returns incoming references. Use `{ direction: "from" }` (Python `direction="from"`) for outgoing references, including the whole body at a function entry. Each row gives actual hex `from` and `to` addresses, `type`, and the opposite function's name (`func`).
+- `db.renameLocal(target, local, name)` and `db.setLocalType(target, local, decl)` (Python `rename_local`, `set_local_type`) take a unique variable name or a hex id from that function's `locals`.
+- `db.exec(code, { structured: true })` (Python `structured=True`) returns the last expression as a JSON `value` rather than a Python repr. Use string dictionary keys, finite numbers and `hex()` for integers outside the safe JavaScript range. A nonrepresentable result fails the request and rolls back undo-recorded edits.
+- Use explicit addresses for ambiguous names. Rename and retype functions at their entries only. `functions(pattern)` searches raw and demangled names; `imports(pattern)` matches the bare name if the module is absent. `data_<hex>` requires a real data variable start.
 
 Binary Ninja writes one comment at a time. By default a function entry selects function documentation, another address inside a function selects a function-local note, and other addresses select a global view note. To override this in `db.comment` or the worker's `comment` helper, use `scope` (`"function"` requires an entry, `"local"` requires a containing function, `"global"` selects the view even inside a function). For example, `await db.comment("main", "First instruction", { scope: "local" })` in JavaScript or `await db.comment("main", "First instruction", scope="local")` in Python preserves both the documentation and any global note. Empty text clears only the selected scope.
 

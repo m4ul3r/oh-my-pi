@@ -29,6 +29,7 @@ import collections
 import hashlib
 import io
 import json
+import math
 import os
 import re
 import signal
@@ -531,8 +532,31 @@ def _prototype(f):
     return f"{f.type.get_string_before_name()} {f.name}{f.type.get_string_after_name()}"
 
 
-def pseudocode(t):
-    """Pseudo C of the function containing the target; falls back to disassembly."""
+def _addressed(line):
+    text = str(line).rstrip()
+    return f"{_hex(line.address)}  {text}" if text and line.address is not None else text
+
+
+def mlil(t):
+    """Addressed medium-level IL for the containing function."""
+    f = func(t)
+    il = f.mlil
+    if il is None:
+        raise LookupError(f"MLIL unavailable for {f.name}: {f.analysis_skip_reason.name}")
+    return _text(_addressed(insn) for insn in il.instructions)
+
+
+def hlil(t):
+    """Addressed high-level IL for the containing function."""
+    f = func(t)
+    il = f.hlil
+    if il is None:
+        raise LookupError(f"HLIL unavailable for {f.name}: {f.analysis_skip_reason.name}")
+    return _text(_addressed(line) for line in il.root.lines)
+
+
+def pseudocode(t, addresses=False):
+    """Pseudo C, optionally with source instruction addresses; falls back to disassembly."""
     f = func(t)
     header = f"// {f.name} @ 0x{f.start:x}-0x{_func_end(f):x}"
     try:
@@ -544,7 +568,7 @@ def pseudocode(t):
             why = f": Binary Ninja skipped analysis ({f.analysis_skip_reason.name})" if f.analysis_skipped else ""
             return _text([header, f"// decompilation unavailable{why}; showing disassembly", *_asm_lines(f)])
         prototype = _prototype(f)
-        body = [str(line).rstrip() for line in pseudo_c.get_linear_lines(hlil.root)]
+        body = [_addressed(line) if addresses else str(line).rstrip() for line in pseudo_c.get_linear_lines(hlil.root)]
     except Exception as e:
         return _text([header, f"// decompilation failed: {e}; showing disassembly", *_asm_lines(f)])
     return _text([header, prototype, *body])
@@ -596,35 +620,42 @@ def _plumbing(bv, f):
 
 
 def _code_refs(bv, ea):
-    """Code references to ea in address order; for a function, also those through its PLT entry or import slot."""
-    refs = list(bv.get_code_refs(ea))
+    """(source, actual destination) pairs, including calls through PLT entries and slots."""
+    refs = [(ref, ea) for ref in bv.get_code_refs(ea)]
     # Binary Ninja gives a function, its PLT entry and its import slot one name, so by name only one
     # of the three can be asked about, and a call through the other two would never be found.
     f = bv.get_function_at(ea)
     if f is not None:
         entries, slots, inner = _plumbing(bv, f)
         for entry in entries:
-            refs += bv.get_code_refs(entry)
+            refs.extend((ref, entry) for ref in bv.get_code_refs(entry))
         for slot in slots:
             # A PLT entry's own jump through the slot is not a caller.
-            refs += (ref for ref in bv.get_code_refs(slot) if ref.function is None or ref.function.start not in inner)
+            refs.extend((ref, slot) for ref in bv.get_code_refs(slot)
+                        if ref.function is None or ref.function.start not in inner)
     # Binary Ninja returns references in no particular order. Functions that share an instruction
     # each reference from it.
-    return sorted(refs, key=lambda ref: ref.address)
+    refs.sort(key=lambda pair: pair[0].address)
+    return refs
 
 
 def xrefs_to(t):
     """Cross-references to the target: [{"from", "type", "func"}], type CALL, CODE or DATA; code references to a function include those through its PLT entry or import slot."""
+    return [{"from": src, "type": kind, "func": name} for src, _, kind, name in _incoming(t)]
+
+
+def _incoming(t):
     bv = _bv()
     ea = resolve(t)
     out = []
-    for ref in _code_refs(bv, ea):
+    for ref, target in _code_refs(bv, ea):
         f = ref.function
         call = f is not None and _is_call(f, ref.address, ref.arch)
-        out.append({"from": ref.address, "type": "CALL" if call else "CODE", "func": f.name if f is not None else None})
+        out.append((ref.address, target, "CALL" if call else "CODE", f.name if f is not None else None))
     for source in bv.get_data_refs(ea):
-        out.append({"from": source, "type": "DATA", "func": _func_name(source)})
-    return sorted(out, key=lambda ref: ref["from"])
+        out.append((source, ea, "DATA", _func_name(source)))
+    out.sort(key=lambda row: row[0])
+    return out
 
 
 def _instructions(f):
@@ -638,25 +669,36 @@ def _instructions(f):
 
 def xrefs_from(t):
     """Cross-references from the target (whole body for a function start): [{"to", "type", "func"}]."""
+    return [{"to": dst, "type": kind, "func": name} for _, dst, kind, name in _outgoing(t)]
+
+
+def _outgoing(t):
     bv = _bv()
     ea = resolve(t)
     f = bv.get_function_at(ea)
     if f is not None:
-        sources = [(source, f, arch) for source, arch in _instructions(f)]
+        sources = ((source, f, arch) for source, arch in _instructions(f))
     else:
         owner = _function_containing(ea)
         blocks = _blocks(owner) if owner is not None else ()
         sources = [(ea, owner, next((block.arch for block in blocks if block.start <= ea < block.end), None))]
-    out = []
     for source, owner, arch in sources:
         if owner is not None:
             targets = bv.get_code_refs_from(source, owner, arch)
             kind = "CALL" if targets and _is_call(owner, source, arch) else "CODE"
             for target in targets:
-                out.append({"to": target, "type": kind, "func": _func_name(target)})
+                yield source, target, kind, _func_name(target)
         for target in bv.get_data_refs_from(source):
-            out.append({"to": target, "type": "DATA", "func": _func_name(target)})
-    return out
+            yield source, target, "DATA", _func_name(target)
+
+
+def references(t, direction="to"):
+    """References to or from a target, with both hex endpoints and the opposite function name."""
+    if direction not in ("to", "from"):
+        raise ValueError("direction must be 'to' or 'from'")
+    rows = _incoming(t) if direction == "to" else _outgoing(t)
+    return [{"from": _hex(src), "to": _hex(dst), "type": kind, "func": name}
+            for src, dst, kind, name in rows]
 
 
 def _unique(names):
@@ -665,7 +707,7 @@ def _unique(names):
 
 def callers(t):
     """Unique names of functions with code references to the target; for a function, also through its PLT entry or import slot."""
-    return _unique(ref.function.name for ref in _code_refs(_bv(), resolve(t)) if ref.function is not None)
+    return _unique(ref.function.name for ref, _ in _code_refs(_bv(), resolve(t)) if ref.function is not None)
 
 
 def _callee_address(bv, ea):
@@ -899,6 +941,67 @@ def make_function(t):
     return {"ea": _hex(ea), "name": f.name}
 
 
+def _local_info(var):
+    ty = var.type
+    return {"id": _hex(var.identifier), "name": var.name, "type": str(ty) if ty is not None else None}
+
+
+def function_info(t):
+    """Containing function, half-open address ranges, aliases, analysis status and editable locals."""
+    f = func(t)
+    symbols = _bv().get_symbols(f.start, 1)
+    aliases = _unique(name for s in symbols for name in (s.name, s.short_name, s.full_name) if name != f.name)
+    return {
+        "ea": _hex(f.start), "end": _hex(_func_end(f)), "size": f.total_bytes, "name": f.name,
+        "ranges": [{"start": _hex(r.start), "end": _hex(r.end)} for r in f.address_ranges],
+        "aliases": aliases, "prototype": _prototype(f),
+        "analysis": {"skipped": f.analysis_skipped, "reason": f.analysis_skip_reason.name if f.analysis_skipped else None},
+        "locals": [_local_info(var) for var in f.vars],
+    }
+
+
+def _local(f, local):
+    if local.startswith("0x"):
+        matches = [v for v in f.vars if _hex(v.identifier) == local]
+    else:
+        matches = [v for v in f.vars if v.name == local]
+    if not matches:
+        raise LookupError(f"unknown local {local!r} in {f.name}; inspect function_info first")
+    if len(matches) > 1:
+        choices = ", ".join(_hex(v.identifier) for v in matches)
+        raise LookupError(f"ambiguous local {local!r} in {f.name}; use an id: {choices}")
+    return matches[0]
+
+
+def rename_local(t, local, name):
+    """Rename one function variable selected by name or function_info id."""
+    f = func(t)
+    var = _local(f, local)
+    name = name.strip()
+    if not name or name.startswith("0x"):
+        raise ValueError("expected a nonempty local name, not an id")
+    if any(v.identifier != var.identifier and v.name == name for v in f.vars):
+        raise ValueError(f"local {name!r} already exists in {f.name}")
+    var.set_name_async(name)
+    wait_analysis()
+    applied = _local_info(_local(f, _hex(var.identifier)))
+    if applied["name"] != name:
+        raise ValueError(f"cannot rename local {local!r} to {name!r}")
+    return applied
+
+
+def set_local_type(t, local, decl):
+    """Retype a function variable selected by name or function_info id; returns its applied type."""
+    f = func(t)
+    var = _local(f, local)
+    ty = _parse_type(_bv(), decl)
+    if ty.type_class == TypeClass.FunctionTypeClass:
+        raise ValueError("expected a local type, not a function prototype")
+    var.set_type_async(ty)
+    wait_analysis()
+    return _local_info(_local(f, _hex(var.identifier)))
+
+
 def help_binja():
     """One line per preloaded helper."""
     return "\n".join(
@@ -922,6 +1025,10 @@ def _signature(fn):
 _HELPERS = (
     resolve,
     func,
+    function_info,
+    references,
+    mlil,
+    hlil,
     pseudocode,
     asm,
     xrefs_to,
@@ -937,6 +1044,8 @@ _HELPERS = (
     rename,
     comment,
     set_type,
+    rename_local,
+    set_local_type,
     make_function,
     wait_analysis,
     help_binja,
@@ -1087,7 +1196,10 @@ def _view_xrefs(target):
     return _text(lines)
 
 
-_TARGET_VIEWS = {"pseudocode": pseudocode, "asm": asm, "xrefs": _view_xrefs}
+_TARGET_VIEWS = {
+    "pseudocode": pseudocode, "addresses": lambda t: pseudocode(t, addresses=True),
+    "asm": asm, "mlil": mlil, "hlil": hlil, "xrefs": _view_xrefs,
+}
 _PLAIN_VIEWS = {
     "overview": _view_overview,
     "imports": _view_imports,
@@ -1174,6 +1286,7 @@ def _open_info():
         "arch": _arch(),
         "bitness": bv.address_size * 8,
         "scopedComments": True,
+        "binjaAnalysis": True,
     }
 
 
@@ -1235,6 +1348,29 @@ def _in_undo_span(body):
         raise
 
 
+def _validate_structured(value):
+    # Validate before committing the undo span. Never silently stringify BN
+    # objects or round a 64-bit address on the way through JavaScript.
+    if value is None or isinstance(value, (str, bool)):
+        return
+    if isinstance(value, int):
+        if abs(value) >= 1 << 53:
+            raise ValueError("integer outside the safe JSON range; return hex(value) or str(value)")
+    elif isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError("non-finite float in structured result")
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            _validate_structured(item)
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            if not isinstance(key, str):
+                raise TypeError("structured result requires string dictionary keys")
+            _validate_structured(item)
+    else:
+        raise TypeError(f"cannot return {type(value).__name__} as structured JSON")
+
+
 def _rpc_exec(params):
     global _EXEC_SINCE_SAVE
     _bv()
@@ -1256,6 +1392,9 @@ def _rpc_exec(params):
             exec(compile(tree, _EXEC_FILE, "exec"), NS)
         if last is not None:
             v = eval(compile(last, _EXEC_FILE, "eval"), NS)
+            if params.get("structured"):
+                _validate_structured(v)
+                return v
             if v is not None:
                 return repr(v)
         return None
@@ -1314,10 +1453,22 @@ def _dirty():
     return BV is not None and bool(BV.file.modified or BV.file.analysis_changed)
 
 
+def _query(query):
+    def handler(params):
+        wait_analysis()
+        return query(params)
+
+    return handler
+
+
 _METHODS = {
     "open": _rpc_open,
     "status": _rpc_status,
     "view": _rpc_view,
+    "function_info": _query(lambda p: function_info(p["target"])),
+    "references": _query(lambda p: references(p["target"], p.get("direction", "to"))),
+    "rename_local": _mutation(lambda p: rename_local(p["target"], p["local"], p["name"])),
+    "set_local_type": _mutation(lambda p: set_local_type(p["target"], p["local"], p["decl"])),
     "exec": _rpc_exec,
     "rename": _mutation(lambda params: rename(params["target"], params["name"])),
     "comment": _mutation(lambda params: comment(

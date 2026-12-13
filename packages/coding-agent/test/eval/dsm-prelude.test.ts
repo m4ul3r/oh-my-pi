@@ -89,7 +89,12 @@ function hostDaemon(endpoint: string): DaemonClient {
 }
 
 const CALL_RESULTS: Record<string, (params: unknown, status: HostStatus) => unknown> = {
-	view: params => ({ text: `view:${field(params, "kind")}:${field(params, "target") ?? ""}` }),
+	view: params => ({
+		text:
+			field(params, "target") === "shop::total"
+				? "one\ntwo\nthree\nfour\nfive"
+				: `view:${field(params, "kind")}:${field(params, "target") ?? ""}`,
+	}),
 	exec: () => ({ output: "printed\n", value: "42", error: "ValueError: preserved" }),
 	save: (_params, status) => ({ idb: status.idbPath }),
 	rename: params => ({ ea: 4096, old: "main", new: field(params, "name") }),
@@ -418,16 +423,50 @@ describe("dsm host capability", () => {
 		).rejects.toThrow("not enabled");
 	});
 
+	it("selects exact lines after a namespaced view and rejects unsupported operations", async () => {
+		const f = await fixture();
+		const handle = await f.getHandle();
+		const view = (suffix: string) => f.invoke({ ...handle, action: "view", view: `shop::total:asm:${suffix}` });
+		expect(await view("2-3")).toBe("two\nthree");
+		expect(await view("raw:2+2")).toBe("two\nthree\n");
+		expect(await view("1,3,-1")).toBe("one\nthree\nfive");
+		expect(await view("4-")).toBe("four\nfive");
+		await expect(view("6")).rejects.toThrow(/beyond end/);
+		await expect(view("3-1")).rejects.toThrow(/Invalid range/);
+		await expect(f.invoke({ ...handle, action: "function_info", target: "main" })).rejects.toThrow(/backend=binja/);
+		await expect(f.invoke({ ...handle, action: "exec", code: "42", structured: true })).rejects.toThrow(
+			/backend=binja/,
+		);
+	});
+
+	it("does not run a structured exec on a legacy worker that would silently ignore the option", async () => {
+		const f = await fixture();
+		f.setBackend("binja");
+		const handle = { ...(await f.getHandle()), backend: "binja" };
+		await expect(f.invoke({ ...handle, action: "exec", code: "42", structured: true })).rejects.toThrow(/reopen/);
+		expect(f.requests.filter(request => request.op === "call")).toEqual([]);
+	});
+
 	it("classifies validated actions for approval and fails invalid arguments closed", async () => {
 		const f = await fixture();
 		const handle = await f.getHandle();
 		const approval = f.prelude.approval;
 		if (typeof approval !== "function") throw new Error("Expected argument-dependent approval");
-		for (const parameters of [{ action: "list" }, { action: "get" }, { ...handle, action: "view" }])
+		for (const parameters of [
+			{ action: "list" },
+			{ action: "owned" },
+			{ action: "get" },
+			{ ...handle, action: "view" },
+			{ ...handle, action: "function_info", target: "main" },
+			{ ...handle, action: "references", target: "main", direction: "from" },
+		])
 			expect(approval(parameters)).toBe("read");
 		for (const parameters of [
 			{ action: "open", path: f.binary },
 			{ ...handle, action: "save" },
+			{ action: "release", reference: handle.lease },
+			{ ...handle, action: "rename_local", target: "main", local: "n", name: "count" },
+			{ ...handle, action: "set_local_type", target: "main", local: "n", decl: "int32_t" },
 			{ ...handle, action: "close" },
 			{ ...handle, action: "rename", target: 4096, name: "new" },
 			{ ...handle, action: "comment", target: "main", text: "" },

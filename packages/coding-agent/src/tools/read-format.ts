@@ -213,6 +213,23 @@ function sliceRawLineRange(text: string, start: number, end: number): string {
 	return text.slice(from, to);
 }
 
+/** Exact programmatic selection: no display padding, line labels or truncation notices. */
+export function selectRawLines(text: string, selector: ParsedSelector): string {
+	if (selector.kind !== "lines" && selector.kind !== "tail") return text;
+	const total = countRawLines(text);
+	const resolved = resolveTailSelector(selector, total);
+	if (resolved.kind !== "lines") return text;
+	const parts = [];
+	for (const { startLine, endLine } of resolved.ranges) {
+		if (startLine > total) continue;
+		parts.push(sliceRawLineRange(text, startLine - 1, Math.min(endLine ?? total, total)));
+	}
+	if (parts.length === 0)
+		throw new ToolError(`Line ${resolved.ranges[0].startLine} is beyond end of text (${total} lines total)`);
+	const selected = parts.join("");
+	return !resolved.raw && selected.endsWith("\n") ? selected.slice(0, -1) : selected;
+}
+
 export function contiguousLineNumbers(startLine: number, count: number): number[] {
 	const lines: number[] = [];
 	for (let offset = 0; offset < count; offset++) lines.push(startLine + offset);

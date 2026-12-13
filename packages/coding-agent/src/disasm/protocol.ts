@@ -57,7 +57,19 @@ export function parseDatabaseHandle(value: string): DatabaseHandle | undefined {
 }
 
 /** RPC methods an omp process may forward to the worker through `call`. */
-export const HOST_CALL_METHODS = ["view", "exec", "rename", "comment", "set_type", "make_function", "save"] as const;
+export const HOST_CALL_METHODS = [
+	"view",
+	"exec",
+	"rename",
+	"comment",
+	"set_type",
+	"make_function",
+	"save",
+	"function_info",
+	"references",
+	"rename_local",
+	"set_local_type",
+] as const;
 
 /** A method forwarded with `call`. */
 export type HostCallMethod = (typeof HOST_CALL_METHODS)[number];
@@ -118,6 +130,7 @@ const infoSchema = type({
 	arch: "string",
 	bitness: "number",
 	"scopedComments?": "boolean",
+	"binjaAnalysis?": "boolean",
 });
 
 const hostStatusSchema = type({

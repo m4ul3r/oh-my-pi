@@ -40,7 +40,19 @@
 			return this.#run("view", { view });
 		}
 		async exec(code, settings = {}) {
-			return this.#run("exec", { code, ...options(settings, ["timeout"]) });
+			return this.#run("exec", { code, ...options(settings, ["timeout", "structured"]) });
+		}
+		async functionInfo(target) {
+			return this.#run("function_info", { target });
+		}
+		async references(target, settings = {}) {
+			return this.#run("references", { target, ...options(settings, ["direction"]) });
+		}
+		async renameLocal(target, local, name) {
+			return this.#run("rename_local", { target, local, name });
+		}
+		async setLocalType(target, local, decl) {
+			return this.#run("set_local_type", { target, local, decl });
 		}
 		async rename(target, name) {
 			return this.#run("rename", { target, name });

@@ -5,6 +5,8 @@
 ### Added
 
 - Scope disassembler handles with Python `async with` or JavaScript `await using`, and recover lost references with `dsm.owned()` and `dsm.release()`.
+- Inspect Binary Ninja function details, addressed pseudocode, MLIL, HLIL and structured references, edit locals, and opt into JSON results from `db.exec()`.
+- Select exact line ranges in `db.view()` using the same selectors as `read`.
 
 ### Fixed
 

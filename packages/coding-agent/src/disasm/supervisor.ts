@@ -16,7 +16,7 @@ import { ToolError } from "../tools/tool-errors";
 import { hostHasInheritableConsole, shouldHideKernelWindow } from "../eval/py/spawn-options";
 import { stageRunnerScript } from "../eval/runner-cache";
 import type { DisasmBackend, WorkerRuntime } from "./backend";
-import type { WorkerState } from "./protocol";
+import type { HostCallMethod, WorkerState } from "./protocol";
 import { type DatabaseLocation, databaseRef, type FatSelection } from "./store";
 
 /** How long a worker gets to answer after an interrupt before it is killed. */
@@ -37,18 +37,8 @@ const LOG_TAIL_LINES = 20;
 /** Environment key carrying the token the worker requires as the first line of every connection. */
 const WORKER_TOKEN_ENV = "OMP_DISASM_WORKER_TOKEN";
 
-/** RPC methods shared by disassembler workers. */
-export type WorkerMethod =
-	| "open"
-	| "status"
-	| "view"
-	| "exec"
-	| "rename"
-	| "comment"
-	| "set_type"
-	| "make_function"
-	| "save"
-	| "close";
+/** Only the supervisor can open, inspect the lifecycle of, or close a worker. */
+export type WorkerMethod = HostCallMethod | "open" | "status" | "close";
 
 /** Loader facts the worker reports when a database opens. */
 export interface DatabaseInfo {
@@ -58,6 +48,8 @@ export interface DatabaseInfo {
 	bitness: number;
 	/** Older Binary Ninja workers silently wrote two comments at an entry. */
 	scopedComments?: boolean;
+	/** This worker supports structured exec and the Binary Ninja analysis RPCs. */
+	binjaAnalysis?: boolean;
 }
 
 /** Per-request cancellation and deadline; either one interrupts a running request. */
@@ -403,6 +395,7 @@ export class DisasmWorker {
 		this.#idbPath = opened.idb;
 		this.#info = { module: opened.module, format: opened.format, arch: opened.arch, bitness: opened.bitness };
 		if (opened.scopedComments) this.#info.scopedComments = true;
+		if (opened.binjaAnalysis) this.#info.binjaAnalysis = true;
 		this.#opened = true;
 		this.#scheduleAutosave();
 	}

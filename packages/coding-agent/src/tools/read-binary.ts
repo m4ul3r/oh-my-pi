@@ -17,7 +17,17 @@ import { buildInMemorySelectorResult } from "./read-format";
 import type { ParsedSelector } from "./read-selector";
 
 /** disassembler view rendered by the worker's `view` method. */
-export type BinaryViewKind = "overview" | "pseudocode" | "asm" | "imports" | "exports" | "strings" | "xrefs";
+export type BinaryViewKind =
+	| "overview"
+	| "pseudocode"
+	| "asm"
+	| "addresses"
+	| "mlil"
+	| "hlil"
+	| "imports"
+	| "exports"
+	| "strings"
+	| "xrefs";
 
 /** Parsed `<binary>:<view>` suffix; `target` is a symbol name or `0x` address. */
 export type BinaryView = { kind: BinaryViewKind; target?: string };
@@ -37,7 +47,7 @@ const VIEW_TIMEOUT_MS = 120_000;
 const BACKEND_CHOICES = new Intl.ListFormat("en", { type: "disjunction" }).format(["auto", ...DISASM_BACKEND_IDS]);
 
 /** Parse a binary read's view suffix; reserved words beat same-named functions, still reachable by `0x` address. */
-export function parseBinaryView(view: string): BinaryView {
+export function parseBinaryView(view: string, backend?: DisasmBackendId): BinaryView {
 	if (view === "") return { kind: "overview" };
 	if (RESERVED_VIEWS.has(view as BinaryViewKind)) return { kind: view as BinaryViewKind };
 	if (view.startsWith("xrefs:")) {
@@ -45,7 +55,16 @@ export function parseBinaryView(view: string): BinaryView {
 		if (!target) throw new ToolError("xrefs needs a target: <binary>:xrefs:<func|0xaddr>");
 		return { kind: "xrefs", target };
 	}
-	if (view.endsWith(":asm")) return { kind: "asm", target: view.slice(0, -":asm".length) };
+	const colon = view.lastIndexOf(":");
+	if (colon >= 0 && view[colon - 1] !== ":") {
+		const kind = view.slice(colon + 1);
+		if (kind === "asm" || kind === "addresses" || kind === "mlil" || kind === "hlil") {
+			if (kind !== "asm" && backend && backend !== "binja")
+				throw new ToolError(`:${kind} requires disassembler.backend=binja`);
+			if (colon === 0) throw new ToolError(`:${kind} needs a function name or address`);
+			return { kind, target: view.slice(0, colon) };
+		}
+	}
 	return { kind: "pseudocode", target: view };
 }
 
@@ -109,13 +128,14 @@ async function renderBinary(
 	signal: AbortSignal | undefined,
 ): Promise<{ text: string; entityLabel: string }> {
 	const bin = formatPathRelativeToCwd(target.absolutePath, session.cwd);
+	const extraViews = target.backend === "binja" ? ", :<func>:addresses, :<func>:mlil, :<func>:hlil" : "";
 	if (target.view === "") {
 		const metadata = await readBinaryMetadata(target.absolutePath, target.arch);
 		const p = slicePath(bin, metadata.fat);
 		const guidance =
 			target.backend === undefined
 				? `Analysis disabled: set disassembler.backend to ${BACKEND_CHOICES} to enable explicit analysis views and dsm.`
-				: `Analysis (explicit opt-in): ${p}:overview, ${p}:<func|0xaddr>, ${p}:<func>:asm, :imports, :exports, :strings, :xrefs:<func|0xaddr>. Use the dsm namespace at help://eval/dsm for scripting or dsm.open.`;
+				: `Analysis (explicit opt-in): ${p}:overview, ${p}:<func|0xaddr>, ${p}:<func>:asm${extraViews}, :imports, :exports, :strings, :xrefs:<func|0xaddr>. Use the dsm namespace at help://eval/dsm for scripting or dsm.open.`;
 		const slices = metadata.fat
 			? `\nPick a universal slice with ${bin}${SLICE_SEPARATOR}<arch> (metadata only until a view is added).`
 			: "";
@@ -132,7 +152,7 @@ async function renderBinary(
 			`${owner.label} databases require disassembler.backend=${owner.id} with ${owner.label} installed. Read the bare database path for metadata.`,
 		);
 	}
-	const view = parseBinaryView(target.view);
+	const view = parseBinaryView(target.view, target.backend);
 	const db = await acquireDatabase(session, target.backend, target.absolutePath, { arch: target.arch, signal });
 	const { text } = await db.request<{ text: string }>("view", view, { signal, timeoutMs: VIEW_TIMEOUT_MS });
 	const entityLabel = `binary ${view.kind}`;
@@ -142,6 +162,6 @@ async function renderBinary(
 	const slices = fat
 		? `; universal slices: ${fat.slices.map(s => (s.arch === fat.slice.arch ? `${s.arch} (shown)` : s.arch)).join(", ")}, pick via ${bin}${SLICE_SEPARATOR}<arch>`
 		: "";
-	const header = `[${db.id}${slices}; views: ${p}:<func|0xaddr> pseudocode, ${p}:<func>:asm, :imports, :exports, :strings, :xrefs:<func|0xaddr>]`;
+	const header = `[${db.id}${slices}; views: ${p}:<func|0xaddr> pseudocode, ${p}:<func>:asm${extraViews}, :imports, :exports, :strings, :xrefs:<func|0xaddr>]`;
 	return { text: `${header}\n${text}`, entityLabel };
 }

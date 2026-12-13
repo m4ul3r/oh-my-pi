@@ -2705,14 +2705,14 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 				}
 			}
 
-			// `bin:main`, `bin:imports`, `bin:main:10-40`: an executable/IDB prefix
-			// routes to a disassembler view; `:raw` keeps the byte-verbatim escape hatch.
+			// `bin:raw` reads file bytes. After an explicit view (`bin:main:raw`),
+			// raw selects the rendered lines, not a literal file named `bin:main`.
 			// Video frame selectors (`:0`) are no line selectors, and a video is no executable.
 			if (question === undefined && !isVideoPath(literalSplit.path)) {
 				const binaryParsed = parseSel(literalSplit.sel);
-				if (!isRawSelector(binaryParsed)) {
-					const binaryView = await resolveBinaryViewPath(this.session, literalSplit.path);
-					if (binaryView) return readBinary(this.session, binaryView, binaryParsed, signal);
+				const binaryView = await resolveBinaryViewPath(this.session, literalSplit.path);
+				if (binaryView && (binaryView.view || !isRawSelector(binaryParsed))) {
+					return readBinary(this.session, binaryView, binaryParsed, signal);
 				}
 			}
 

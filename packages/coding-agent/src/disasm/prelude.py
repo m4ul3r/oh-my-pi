@@ -39,8 +39,20 @@ def _make_dsm():
         async def view(self, view="overview"):
             return await self._run("view", {"view": view})
 
-        async def exec(self, code, *, timeout=None):
-            return await self._run("exec", {"code": code, "timeout": timeout})
+        async def exec(self, code, *, timeout=None, structured=False):
+            return await self._run("exec", {"code": code, "timeout": timeout, "structured": structured})
+
+        async def function_info(self, target):
+            return await self._run("function_info", {"target": target})
+
+        async def references(self, target, *, direction="to"):
+            return await self._run("references", {"target": target, "direction": direction})
+
+        async def rename_local(self, target, local, name):
+            return await self._run("rename_local", {"target": target, "local": local, "name": name})
+
+        async def set_local_type(self, target, local, decl):
+            return await self._run("set_local_type", {"target": target, "local": local, "decl": decl})
 
         async def rename(self, target, name):
             return await self._run("rename", {"target": target, "name": name})

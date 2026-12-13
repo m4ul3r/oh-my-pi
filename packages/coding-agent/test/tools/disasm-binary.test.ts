@@ -90,6 +90,10 @@ describe("parseBinaryView", () => {
 		["overview", { kind: "overview" }],
 		["imports", { kind: "imports" }],
 		["main:asm", { kind: "asm", target: "main" }],
+		["shop::addresses", { kind: "pseudocode", target: "shop::addresses" }],
+		["shop::total:addresses", { kind: "addresses", target: "shop::total" }],
+		["0x401000:mlil", { kind: "mlil", target: "0x401000" }],
+		["main:hlil", { kind: "hlil", target: "main" }],
 		["xrefs:0x401000", { kind: "xrefs", target: "0x401000" }],
 		["sub_1000", { kind: "pseudocode", target: "sub_1000" }],
 	])("%p → %p", (view, expected) => {

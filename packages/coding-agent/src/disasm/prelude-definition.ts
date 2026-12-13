@@ -6,8 +6,11 @@ import type { HostEvalPreludeDefinition } from "../eval/preludes";
 import dsmDocumentation from "../prompts/tools/dsm.md" with { type: "text" };
 import dsmGuidance from "../prompts/tools/dsm-guidance.md" with { type: "text" };
 import type { ToolSession } from "../tools";
+import { splitPathAndSel } from "../tools/details/read";
 import { resolveToCwd } from "../tools/path-utils";
 import { parseBinaryView } from "../tools/read-binary";
+import { selectRawLines } from "../tools/read-format";
+import { parseSel } from "../tools/read-selector";
 import { cfgToolsMaxTimeout } from "../tools/settings";
 import { clampTimeout } from "../tools/tool-timeouts";
 import { cfgDisasmBackend } from "./active";
@@ -29,7 +32,18 @@ const paramsSchema = type({ action: "'open'", path: "string > 0", "+": "reject" 
 	.or({ action: "'release'", reference: "string > 0", "save?": "boolean", "+": "reject" })
 	.or({ action: "'get'", "ref?": "string > 0", "+": "reject" })
 	.or({ ...handleFields, action: "'view'", "view?": "string", "+": "reject" })
-	.or({ ...handleFields, action: "'exec'", code: "string > 0", "timeout?": "number", "+": "reject" })
+	.or({
+		...handleFields,
+		action: "'exec'",
+		code: "string > 0",
+		"timeout?": "number",
+		"structured?": "boolean",
+		"+": "reject",
+	})
+	.or({ ...handleFields, action: "'function_info'", target, "+": "reject" })
+	.or({ ...handleFields, action: "'references'", target, "direction?": "'to' | 'from'", "+": "reject" })
+	.or({ ...handleFields, action: "'rename_local'", target, local: "string > 0", name: "string > 0", "+": "reject" })
+	.or({ ...handleFields, action: "'set_local_type'", target, local: "string > 0", decl: "string > 0", "+": "reject" })
 	.or({ ...handleFields, action: "'rename'", target, name: "string > 0", "+": "reject" })
 	.or({
 		...handleFields,
@@ -49,7 +63,7 @@ type DsmParams = typeof paramsSchema.infer;
 
 interface ExecResult {
 	output: string;
-	value: string | null;
+	value: unknown;
 	error: string | null;
 }
 
@@ -132,6 +146,11 @@ function describeCall(parameters: unknown): string | undefined {
 			return `dsm.view(${JSON.stringify(params.view ?? "overview")})`;
 		case "rename":
 			return `dsm.rename(${JSON.stringify(params.target)}, ${JSON.stringify(params.name)})`;
+		case "rename_local":
+		case "set_local_type":
+			return `dsm.${params.action}(${JSON.stringify(params.target)}, ${JSON.stringify(params.local)})`;
+		case "function_info":
+		case "references":
 		case "comment":
 		case "set_type":
 		case "make_function":
@@ -278,13 +297,53 @@ export function createDsmPrelude(session: ToolSession): HostEvalPreludeDefinitio
 			throw notOpen();
 		const db = entry.db;
 		const options = { signal, timeoutMs: REQUEST_TIMEOUT_MS };
+		if (
+			params.action === "function_info" ||
+			params.action === "references" ||
+			params.action === "rename_local" ||
+			params.action === "set_local_type" ||
+			(params.action === "exec" && params.structured)
+		) {
+			if (backend !== "binja")
+				throw new ToolError(`This dsm.${params.action} operation requires disassembler.backend=binja`);
+			// Old daemons ignore unknown methods and old workers silently run
+			// structured exec as repr, including any edits in the submitted code.
+			if (!db.info.binjaAnalysis) {
+				throw new ToolError(
+					"This Binary Ninja worker predates structured analysis. Close all references and reopen in an updated omp daemon.",
+				);
+			}
+		}
 		switch (params.action) {
-			case "view":
-				return (await db.request<{ text: string }>("view", parseBinaryView(params.view ?? "overview"), options))
-					.text;
+			case "view": {
+				const { path, sel } = splitPathAndSel(params.view ?? "overview");
+				const selector = parseSel(sel);
+				const { text } = await db.request<{ text: string }>("view", parseBinaryView(path, backend), options);
+				return selectRawLines(text, selector);
+			}
+			case "function_info":
+				return db.request(params.action, { target: params.target }, options);
+			case "references":
+				return db.request(params.action, { target: params.target, direction: params.direction }, options);
+			case "rename_local":
+				return db.request(
+					params.action,
+					{ target: params.target, local: params.local, name: params.name },
+					options,
+				);
+			case "set_local_type":
+				return db.request(
+					params.action,
+					{ target: params.target, local: params.local, decl: params.decl },
+					options,
+				);
 			case "exec": {
 				const seconds = clampTimeout("dsm", params.timeout, cfgToolsMaxTimeout.get(session.settings));
-				return db.request<ExecResult>("exec", { code: params.code }, { signal, timeoutMs: seconds * 1000 });
+				return db.request<ExecResult>(
+					"exec",
+					{ code: params.code, structured: params.structured },
+					{ signal, timeoutMs: seconds * 1000 },
+				);
 			}
 			case "rename":
 				return db.request<unknown>("rename", { target: params.target, name: params.name }, options);
@@ -331,6 +390,8 @@ export function createDsmPrelude(session: ToolSession): HostEvalPreludeDefinitio
 			return parsed.action === "list" ||
 				parsed.action === "owned" ||
 				parsed.action === "get" ||
+				parsed.action === "function_info" ||
+				parsed.action === "references" ||
 				parsed.action === "view"
 				? "read"
 				: "write";
