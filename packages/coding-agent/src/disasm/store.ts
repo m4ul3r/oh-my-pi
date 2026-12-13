@@ -227,17 +227,28 @@ async function hashFileContent(absPath: string): Promise<string> {
 	return sha;
 }
 
-/**
- * Lock target of an in-place database at `realPath` (already symlink-resolved). A file directly inside one of
- * `backend`'s managed store directories (`<agent dir>/<storeDir>/<id>/`) shares that directory's `db` lock,
- * spelled exactly as {@link locateDatabase} spells it for the managed unit, so opening a managed database by
- * its own path cannot run beside the unit that manages it.
- */
-async function inPlaceLockTarget(backend: DisasmBackend, realPath: string): Promise<string> {
+/** Share the writer lock with every file in a store directory, but share the
+ * live unit only with its canonical database, never a sibling backup. */
+async function inPlaceIdentity(backend: DisasmBackend, realPath: string): Promise<{ id: string; lockTarget: string }> {
 	const dir = path.dirname(realPath);
 	const storeRoot = path.join(getAgentDir(), backend.storeDir);
 	const realStoreRoot = await fs.promises.realpath(storeRoot).catch(() => storeRoot);
-	return path.dirname(dir) === realStoreRoot ? path.join(storeRoot, path.basename(dir), "db") : realPath;
+	const managed = path.dirname(dir) === realStoreRoot;
+	const folder = path.basename(dir);
+	const lockTarget = managed ? path.join(storeRoot, folder, "db") : realPath;
+	if (managed && /^[0-9a-f]{16}-/.test(folder)) {
+		const stem = path.basename(realPath, backend.databaseExt);
+		const staged = folder.slice(17);
+		// A universal slice appends its architecture to the key, not the staged filename.
+		if (
+			path.basename(realPath) === backend.databaseName(stem) &&
+			(staged === stem || (staged.startsWith(`${stem}.`) && (await Bun.file(path.join(dir, stem)).exists())))
+		) {
+			return { id: folder, lockTarget };
+		}
+	}
+	const pathSha = new Bun.CryptoHasher("sha256").update(realPath).digest("hex");
+	return { id: `${sanitizeDatabaseName(path.basename(realPath))}-${pathSha.slice(0, 8)}`, lockTarget };
 }
 
 /**
@@ -262,16 +273,14 @@ export async function locateDatabase(
 	if (isDatabase) {
 		// A missing file keeps its lexical path; the worker's open reports it.
 		const realPath = await fs.promises.realpath(absPath).catch(() => absPath);
-		const pathSha = new Bun.CryptoHasher("sha256").update(realPath).digest("hex");
 		return {
-			id: `${sanitizeDatabaseName(path.basename(realPath))}-${pathSha.slice(0, 8)}`,
+			...(await inPlaceIdentity(backend, realPath)),
 			dir: path.dirname(realPath),
 			sourcePath: absPath,
 			stagedPath: realPath,
 			kind: "inplace",
 			openPath: realPath,
 			isNew: false,
-			lockTarget: await inPlaceLockTarget(backend, realPath),
 		};
 	}
 

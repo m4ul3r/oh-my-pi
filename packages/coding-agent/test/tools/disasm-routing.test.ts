@@ -167,6 +167,7 @@ describe("single writer for in-place databases", () => {
 			expect(managed.kind).toBe("store");
 			expect(await locateDatabase(descriptor, database)).toMatchObject({
 				kind: "inplace",
+				id: managed.id,
 				lockTarget: path.join(managed.dir, "db"),
 				openPath: database,
 			});
@@ -183,8 +184,12 @@ describe("single writer for in-place databases", () => {
 		const direct = await locateDatabase(descriptor, database);
 		const viaLink = await locateDatabase(descriptor, link);
 		expect(viaLink.lockTarget).toBe(managed.lockTarget);
+		expect(viaLink.id).toBe(managed.id);
 		expect(viaLink.id).toBe(direct.id);
 		expect(viaLink.openPath).toBe(database);
+		const backup = path.join(managed.dir, "backup.bndb");
+		await Bun.write(backup, sqliteBytes());
+		expect((await locateDatabase(descriptor, backup)).id).not.toBe(managed.id);
 	});
 
 	it("matches the managed lock when the agent directory itself is reached through a symlink", async () => {

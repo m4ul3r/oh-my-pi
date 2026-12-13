@@ -367,6 +367,22 @@ describe("dsm host capability", () => {
 		expect(f.status.references).toBe(0);
 	});
 
+	it("recovers a lost reference without releasing another owner's copy or retaining a new one", async () => {
+		const f = await fixture();
+		const lost = await f.getHandle();
+		const child = f.child();
+		const kept = await child.getHandle();
+		expect(await f.invoke({ action: "owned" })).toEqual([
+			expect.objectContaining({ reference: lost.lease, id: f.status.id }),
+		]);
+		await expect(child.invoke({ action: "release", reference: lost.lease })).rejects.toThrow("dsm.open");
+		await f.invoke({ action: "release", reference: lost.lease, save: false });
+		expect(f.status.references).toBe(1);
+		expect(await f.invoke({ action: "owned" })).toEqual([]);
+		await expect(f.invoke({ ...lost, action: "view" })).rejects.toThrow("dsm.open");
+		expect(await child.invoke({ ...kept, action: "view" })).toBe("view:overview:");
+	});
+
 	it("drains an in-flight retain on disposal without releasing a child's reference", async () => {
 		const f = await fixture();
 		const parent = await f.invoke({ action: "open", path: "sample" });
@@ -466,6 +482,48 @@ describe("dsm host capability", () => {
 
 describe("dsm in real eval runtimes", () => {
 	for (const language of ["js", "py"]) {
+		it(`releases ${language} scoped handles on error and recovers discarded handles`, async () => {
+			const f = await fixture();
+			const code =
+				language === "js"
+					? `
+const kept = await dsm.open("sample");
+await dsm.get();
+try {
+    await using scoped = await dsm.get();
+    throw new Error("test");
+} catch (e) { if (e.message !== "test") throw e; }
+const lost = (await dsm.owned()).filter(d => d.reference !== kept.reference);
+if (lost.length !== 1) throw new Error("scope leaked");
+await dsm.release(lost[0].reference, {save:false});
+await kept.close();
+await using last = await dsm.open("sample");
+print(await last.view("main"));`
+					: `
+import asyncio
+kept = await asyncio.create_task(dsm.open("sample"))
+await dsm.get()
+try:
+    async with dsm.get() as scoped:
+        raise ValueError("test")
+except ValueError:
+    pass
+lost, = [d for d in await dsm.owned() if d["reference"] != kept.reference]
+await dsm.release(lost["reference"], save=False)
+await kept.close()
+async with dsm.open("sample") as last:
+    print(await last.view("main"))`;
+			const sessionId = `dsm-scope-${language}-${crypto.randomUUID()}`;
+			if (language === "js") cleanups.unshift(() => resetVmContext(sessionId));
+			const result =
+				language === "js"
+					? await executeJs(code, { cwd: f.dir, sessionId, session: f.session })
+					: await executePython(code, { cwd: f.dir, sessionId, toolSession: f.session, kernelMode: "per-call" });
+			expect(result.output).toContain("view:pseudocode:main");
+			expect(f.status.references).toBe(0);
+			expect(f.requests).toContainEqual(expect.objectContaining({ op: "release", save: false }));
+		}, 60_000);
+
 		it(`dispatches ${language} retained handles and preserves structured worker results`, async () => {
 			const f = await fixture();
 			const reportPath = path.join(f.dir, "result.json");

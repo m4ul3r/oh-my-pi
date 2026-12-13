@@ -874,7 +874,7 @@ async function demoteTopLevelLexicals(code: string, options: { publishGlobals?: 
 		if (node.type === "VariableDeclaration") {
 			const decl = node as unknown as BabelVariableDeclaration;
 			if (decl.kind === "const" || decl.kind === "let") targets.push({ node: decl, demote: true });
-			else if (publishGlobals) targets.push({ node: decl, demote: false });
+			else if (publishGlobals && decl.kind === "var") targets.push({ node: decl, demote: false });
 		} else if (node.type === "ClassDeclaration") {
 			const decl = node as unknown as BabelClassDeclaration;
 			if (decl.id) targets.push({ node: decl, demote: true });

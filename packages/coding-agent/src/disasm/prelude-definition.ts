@@ -25,6 +25,8 @@ const handleFields = { lease: type("string > 0"), backend: type.enumerated(...DI
 const target = type("string > 0").or("number.integer");
 const paramsSchema = type({ action: "'open'", path: "string > 0", "+": "reject" })
 	.or({ action: "'list'", "+": "reject" })
+	.or({ action: "'owned'", "+": "reject" })
+	.or({ action: "'release'", reference: "string > 0", "save?": "boolean", "+": "reject" })
 	.or({ action: "'get'", "ref?": "string > 0", "+": "reject" })
 	.or({ ...handleFields, action: "'view'", "view?": "string", "+": "reject" })
 	.or({ ...handleFields, action: "'exec'", code: "string > 0", "timeout?": "number", "+": "reject" })
@@ -122,6 +124,10 @@ function describeCall(parameters: unknown): string | undefined {
 			return `dsm.get(${params.ref === undefined ? "" : JSON.stringify(params.ref)})`;
 		case "list":
 			return "dsm.list()";
+		case "owned":
+			return "dsm.owned()";
+		case "release":
+			return `dsm.release(${JSON.stringify(params.reference)})`;
 		case "view":
 			return `dsm.view(${JSON.stringify(params.view ?? "overview")})`;
 		case "rename":
@@ -173,8 +179,10 @@ export function createDsmPrelude(session: ToolSession): HostEvalPreludeDefinitio
 				await db.release(reference.lease, { save: true });
 				throw error;
 			}
-			owner.references.set(reference.lease, { backend, db, reference });
-			return { ...describe(db, backend), lease: reference.lease, handle: reference.handle };
+			// Session-local ids are safe to list; never publish the daemon's tunnel lease.
+			const lease = crypto.randomUUID();
+			owner.references.set(lease, { backend, db, reference });
+			return { ...describe(db, backend), lease, handle: reference.handle };
 		};
 		const openDatabases = async () => {
 			const databases = new Map((await listDatabases(backend)).map(db => [db.handle, db]));
@@ -189,6 +197,19 @@ export function createDsmPrelude(session: ToolSession): HostEvalPreludeDefinitio
 		switch (params.action) {
 			case "list":
 				return (await openDatabases()).map(db => describe(db, backend));
+			case "owned": {
+				const owned = [];
+				for (const [reference, entry] of owner.references) {
+					const { db } = entry;
+					if (entry.backend === backend && db.connected && db.handle === entry.reference.handle) {
+						owned.push({ reference, id: db.id, backend, ref: db.ref, path: db.idbPath });
+					}
+				}
+				return owned;
+			}
+			case "release":
+				params = { action: "close", backend, lease: params.reference, save: params.save };
+				break;
 			case "get": {
 				if (params.ref === undefined) {
 					const dbs = await openDatabases();
@@ -307,7 +328,12 @@ export function createDsmPrelude(session: ToolSession): HostEvalPreludeDefinitio
 		approval: parameters => {
 			const parsed = paramsSchema(parameters);
 			if (parsed instanceof type.errors || parsed.action === "exec") return "exec";
-			return parsed.action === "list" || parsed.action === "get" || parsed.action === "view" ? "read" : "write";
+			return parsed.action === "list" ||
+				parsed.action === "owned" ||
+				parsed.action === "get" ||
+				parsed.action === "view"
+				? "read"
+				: "write";
 		},
 		invoke: async (parameters, context) => {
 			const parsed = paramsSchema(parameters);

@@ -2,10 +2,15 @@
 
 ## [Unreleased]
 
+### Added
+
+- Scope disassembler handles with Python `async with` or JavaScript `await using`, and recover lost references with `dsm.owned()` and `dsm.release()`.
+
 ### Fixed
 
 - Binary Ninja `dsm` comments at function entries now update only the function documentation. Use `scope` to select a function-local or global address note without overwriting other comments.
 - Binary Ninja now reports ambiguous symbols and conflicting renames, rejects misplaced function edits, and recognizes generated data names and demangled function searches.
+- Reopening a managed database by its saved path now attaches to the same live database.
 
 ## [19.6.0] - 2026-12-12
 

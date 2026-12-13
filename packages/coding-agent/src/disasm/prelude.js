@@ -16,11 +16,11 @@
 		return value;
 	};
 	class Database {
-		#lease;
+		#closed = false;
 		#reference;
 		#backend;
 		constructor(descriptor) {
-			this.#lease = descriptor.lease;
+			this.reference = descriptor.lease;
 			this.#reference = descriptor.handle;
 			this.#backend = descriptor.backend;
 			this.id = descriptor.id;
@@ -34,7 +34,7 @@
 			return this.#reference;
 		}
 		async #run(action, parameters = {}) {
-			return call(action, { ...parameters, lease: this.#lease, backend: this.#backend });
+			return call(action, { ...parameters, lease: this.reference, backend: this.#backend });
 		}
 		async view(view = "overview") {
 			return this.#run("view", { view });
@@ -58,7 +58,12 @@
 			return this.#run("save");
 		}
 		async close(settings = {}) {
-			return this.#run("close", options(settings, ["save"]));
+			const result = await this.#run("close", options(settings, ["save"]));
+			this.#closed = true;
+			return result;
+		}
+		async [Symbol.asyncDispose]() {
+			if (!this.#closed) await this.close();
 		}
 	}
 	globalThis.dsm = Object.freeze({
@@ -67,6 +72,12 @@
 		},
 		async list() {
 			return call("list");
+		},
+		async owned() {
+			return call("owned");
+		},
+		async release(reference, settings = {}) {
+			return call("release", { reference, ...options(settings, ["save"]) });
 		},
 		async get(ref) {
 			return new Database(await call("get", { ref }));
