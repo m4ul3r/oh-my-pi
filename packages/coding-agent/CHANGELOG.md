@@ -10,6 +10,7 @@
 
 ### Fixed
 
+- Binary Ninja now refuses to split functions or turn data into code without an explicit `force` override.
 - Binary Ninja `dsm` comments at function entries now update only the function documentation. Use `scope` to select a function-local or global address note without overwriting other comments.
 - Binary Ninja now reports ambiguous symbols and conflicting renames, rejects misplaced function edits, and recognizes generated data names and demangled function searches.
 - Reopening a managed database by its saved path now attaches to the same live database.

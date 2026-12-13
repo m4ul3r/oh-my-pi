@@ -928,10 +928,27 @@ def set_type(t, decl):
     return {"ea": _hex(ea), "type": str(ty)}
 
 
-def make_function(t):
-    """Create a function at the target; returns {"ea", "name"}."""
+def make_function(t, force=False):
+    """Create a function on unclaimed code. force=True permits splitting a function or treating data as code."""
+    if not isinstance(force, bool):
+        raise TypeError("force must be a boolean")
     bv = _bv()
     ea = resolve(t)
+    owner = _function_containing(ea)
+    if owner is not None and owner.start == ea:
+        return {"ea": _hex(ea), "name": owner.name}
+    # Removing a newly created function does not restore a split owner's bounds.
+    if not force:
+        if owner is not None:
+            raise ValueError(
+                f"{_hex(ea)} is inside {owner.name} (start {_hex(owner.start)}); "
+                "use force only to intentionally split the function"
+            )
+        if (not bv.is_offset_executable(ea) or not bv.is_offset_code_semantics(ea)
+                or bv.get_data_var_at(ea) is not None or bv.get_string_at(ea) is not None):
+            raise ValueError(
+                f"{_hex(ea)} is data or non-executable; use force only to intentionally treat it as code"
+            )
     if bv.create_user_function(ea) is None:
         raise ValueError(f"cannot create function at 0x{ea:x}")
     _wait_analysis(bv)
@@ -1287,6 +1304,7 @@ def _open_info():
         "bitness": bv.address_size * 8,
         "scopedComments": True,
         "binjaAnalysis": True,
+        "guardedFunctionCreation": True,
     }
 
 
@@ -1475,7 +1493,7 @@ _METHODS = {
         params["target"], params["text"], params.get("repeatable", False), params.get("scope")
     )),
     "set_type": _mutation(lambda params: set_type(params["target"], params["decl"])),
-    "make_function": _mutation(lambda params: make_function(params["target"])),
+    "make_function": _mutation(lambda params: make_function(params["target"], params.get("force", False))),
     "save": _rpc_save,
 }
 

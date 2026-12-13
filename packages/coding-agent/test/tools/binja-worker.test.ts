@@ -321,7 +321,14 @@ missing`;
 				);
 			}
 			expect((await exec(worker, `bv.get_data_var_at(0x${inside}) is None`)).value).toBe("True");
-			expect(await worker.request("make_function", { target: `0x${inside}` })).toEqual({
+			const before = await worker.request("function_info", { target: "_start" });
+			await expect(worker.request("make_function", { target: `0x${inside}` })).rejects.toThrow(
+				/inside _start.*force/,
+			);
+			expect(await worker.request("function_info", { target: "_start" })).toEqual(before);
+			expect((await exec(worker, `make_function('omp_global')`)).error).toContain("data or non-executable");
+			expect((await exec(worker, `bv.get_function_at(${data}) is None`)).value).toBe("True");
+			expect(await worker.request("make_function", { target: `0x${inside}`, force: true })).toEqual({
 				ea: `0x${inside}`,
 				name: `sub_${inside}`,
 			});
@@ -551,16 +558,20 @@ await db.setType("helper", "int helper(int count)");
 const local = await db.renameLocal("helper", "count", "units");
 await db.setLocalType("helper", local.id, "uint32_t");
 const info = await db.functionInfo("helper");
+const inside = (await db.view("helper:asm:2")).split(" ")[0];
+let rejected;
+try { await db.makeFunction(inside); } catch (error) { rejected = error.message; }
 const saved = await db.save();
 await using copy = await dsm.open(saved.path);
 if (copy.handle() !== db.handle()) throw new Error("opened a second writer");
 const refs = await db.references("api", {direction:"from"});
 const result = await db.exec("[(1, True), {'ok': None}]", {structured:true});
-await Bun.write(${JSON.stringify(reportPath)}, JSON.stringify({info,refs,result}));`,
+await Bun.write(${JSON.stringify(reportPath)}, JSON.stringify({info,refs,result,rejected}));`,
 					{ cwd: session.cwd, sessionId, session },
 				);
 				expect(js.exitCode, js.output).toBe(0);
 				const report = await Bun.file(reportPath).json();
+				expect(report.rejected).toMatch(/inside helper.*force/);
 				expect(report.info).toMatchObject({
 					prototype: expect.stringContaining("uint32_t units"),
 					ranges: expect.arrayContaining([
@@ -580,6 +591,7 @@ await Bun.write(${JSON.stringify(reportPath)}, JSON.stringify({info,refs,result}
 async with dsm.open("libfix.so") as db:
     info = await db.function_info("helper")
     assert "uint32_t units" in info["prototype"], info
+    assert (await db.make_function("helper"))["ea"] == info["ea"]
     refs = await db.references("helper")
     assert any(r["func"] == "api" and r["type"] == "CALL" for r in refs), refs
     assert (await db.exec("references('helper')", structured=True))["value"] == refs

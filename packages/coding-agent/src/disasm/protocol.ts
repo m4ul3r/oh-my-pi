@@ -131,6 +131,7 @@ const infoSchema = type({
 	bitness: "number",
 	"scopedComments?": "boolean",
 	"binjaAnalysis?": "boolean",
+	"guardedFunctionCreation?": "boolean",
 });
 
 const hostStatusSchema = type({

@@ -50,6 +50,8 @@ export interface DatabaseInfo {
 	scopedComments?: boolean;
 	/** This worker supports structured exec and the Binary Ninja analysis RPCs. */
 	binjaAnalysis?: boolean;
+	/** Older Binary Ninja workers can silently split a function or convert data to code. */
+	guardedFunctionCreation?: boolean;
 }
 
 /** Per-request cancellation and deadline; either one interrupts a running request. */
@@ -396,6 +398,7 @@ export class DisasmWorker {
 		this.#info = { module: opened.module, format: opened.format, arch: opened.arch, bitness: opened.bitness };
 		if (opened.scopedComments) this.#info.scopedComments = true;
 		if (opened.binjaAnalysis) this.#info.binjaAnalysis = true;
+		if (opened.guardedFunctionCreation) this.#info.guardedFunctionCreation = true;
 		this.#opened = true;
 		this.#scheduleAutosave();
 	}

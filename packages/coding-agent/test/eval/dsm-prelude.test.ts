@@ -473,6 +473,7 @@ describe("dsm host capability", () => {
 			{ ...handle, backend: "binja", action: "comment", target: "main", text: "note", scope: "local" },
 			{ ...handle, action: "set_type", target: "main", decl: "int main()" },
 			{ ...handle, action: "make_function", target: "main" },
+			{ ...handle, backend: "binja", action: "make_function", target: "main", force: true },
 		])
 			expect(approval(parameters)).toBe("write");
 		expect(approval({ ...handle, action: "exec", code: "42" })).toBe("exec");
@@ -480,6 +481,7 @@ describe("dsm host capability", () => {
 			{ action: "list", code: "hidden" },
 			{ ...handle, action: "view", timeout: 1 },
 			{ ...handle, action: "comment", target: "main", text: "note", scope: "both" },
+			{ ...handle, action: "make_function", target: "main", force: "true" },
 			{ action: "close" },
 		]) {
 			expect(approval(parameters)).toBe("exec");
@@ -488,6 +490,18 @@ describe("dsm host capability", () => {
 		await expect(
 			f.invoke({ ...handle, action: "comment", target: "main", text: "note", scope: "global" }),
 		).rejects.toThrow(/only supported by Binary Ninja/);
+		await expect(f.invoke({ ...handle, action: "make_function", target: "main", force: true })).rejects.toThrow(
+			/only supported by Binary Ninja/,
+		);
+	});
+
+	it("refuses function creation before an older Binary Ninja worker can split an existing function", async () => {
+		const f = await fixture();
+		f.setBackend("binja");
+		const db = await f.invoke({ action: "open", path: "sample" });
+		const args = { lease: field(db, "lease"), backend: "binja", action: "make_function", target: 4097 };
+		await expect(f.invoke(args)).rejects.toThrow(/cannot check function placement/);
+		expect(f.requests.some(r => r.op === "call" && r.method === "make_function")).toBe(false);
 	});
 
 	it("refuses entry comments on an older Binary Ninja worker that writes two scopes", async () => {
